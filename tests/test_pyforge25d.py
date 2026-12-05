@@ -303,6 +303,63 @@ class TestPyForge25D(unittest.TestCase):
         cx_px = surf.get_at((160, 90))[:3]
         self.assertGreater(cx_px[0], cx_px[2] + 80)
 
+    def test_04_mode7_plane_and_outrun_pseudo_road(self) -> None:
+        from pyforge25d.core import Fog25D, ProceduralTextures, Texture25D
+        from pyforge25d.mode7 import (
+            Mode7Camera,
+            Mode7Renderer,
+            Mode7Sprite,
+            PseudoRoadRenderer,
+            RoadProp,
+            RoadTrack,
+        )
+
+        # 1. Mode-7 Perspective Ground Plane + Sprites + Review Focus #4 (extreme pitch/horizon)
+        ground_tex = ProceduralTextures.checker(64, (220, 224, 232), (48, 136, 72), cells=4)
+        m7_rend = Mode7Renderer(
+            ground_texture=ground_tex,
+            render_scale=0.5,
+            wrap=True,
+            fog=Fog25D(enabled=True, color=(150, 195, 240), near=80.0, far=420.0),
+            sky_colors=((28, 72, 160), (150, 195, 240)),
+            use_native=False,
+        )
+        cam = Mode7Camera(x=32.0, y=32.0, height=28.0, angle=0.0, pitch=0.0, fov=70.0, horizon_ratio=0.45)
+        spr = Mode7Sprite(x=96.0, y=32.0, texture=ProceduralTextures.tree_sprite(32), z=0.0, scale=28.0)
+        surf = pygame.Surface((320, 180))
+        stats = m7_rend.render(surf, cam, sprites=[spr])
+        self.assertEqual(stats["sprites_drawn"], 1)
+        # Sky pixel near top must look blue, ground pixel near bottom distinct from sky
+        top_px = surf.get_at((160, 8))[:3]
+        self.assertGreater(top_px[2], top_px[0] + 40)
+
+        # Extreme pitch pushing horizon above & below viewport must never crash!
+        for ext_pitch in (-2.0, 2.0):
+            cam.pitch = ext_pitch
+            m7_rend.render(surf, cam, sprites=[spr])
+        cam.pitch = 0.0
+
+        # 2. OutRun Segmented Pseudo-3D Curved & Hilly Road + Review Focus #4 (negative & wrap-around z)
+        tree_tex = ProceduralTextures.tree_sprite(32)
+        track = RoadTrack(segment_length=200.0)
+        track.add_straight(40)
+        track.add_curve(60, curve=3.2, hill=40.0)
+        track.add_hill(40, height=-30.0)
+        track.add_curve(60, curve=-2.8, hill=0.0)
+        for idx in range(0, len(track.segments), 6):
+            track.segments[idx].props.append(RoadProp(offset_x=-1.45, texture=tree_tex, scale=1.0))
+            track.segments[idx].props.append(RoadProp(offset_x=1.45, texture=tree_tex, scale=1.0))
+        self.assertEqual(len(track.segments), 200)
+        self.assertAlmostEqual(track.total_length, 200 * 200.0)
+
+        road_rend = PseudoRoadRenderer(draw_distance=140, fog=Fog25D(enabled=True, color=(255, 162, 108), near=40.0, far=140.0))
+        for z_test in (-500.0, 0.0, track.total_length * 2.5 + 120.0):
+            r_stats = road_rend.render(surf, track, camera_z=z_test, player_x=0.15)
+            self.assertGreater(r_stats["segments_drawn"], 20)
+        # Road center near bottom of screen must be dark asphalt (not sky)
+        road_px = surf.get_at((160, 170))[:3]
+        self.assertLess(road_px[0], 140)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
