@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyforge25d"
+version = "1.0.0"
+description = "Modular 2.5D Rendering Suite for Pygame: DDA Raycaster, Volumetric Sprite Stacking, SNES Mode-7 & OutRun Pseudo-3D Roads, and Unit-Stacked Isometric Engine with optional C99 acceleration."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [
+    { name = "Drakonosinc" }
+]
+requires-python = ">=3.10"
+dependencies = [
+    "pygame-ce>=2.4.0",
+    "numpy>=1.24.0",
+]
+keywords = [
+    "pygame",
+    "2.5d",
+    "raycaster",
+    "doom",
+    "sprite-stacking",
+    "mode7",
+    "outrun",
+    "isometric",
+    "gamedev",
+    "software-renderer",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Games/Entertainment",
+    "Topic :: Multimedia :: Graphics",
+]
+
+[project.urls]
+Homepage = "https://github.com/Drakonosinc/PyForge2.5D"
+Repository = "https://github.com/Drakonosinc/PyForge2.5D"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+pyforge25d = ["core/_native_25d.c"]
