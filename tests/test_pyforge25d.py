@@ -241,6 +241,68 @@ class TestPyForge25D(unittest.TestCase):
         # Minimap overlay draws cleanly onto screen
         renderer.draw_minimap(surf_lit, cam, gmap, pygame.Rect(6, 6, 84, 84), sprites=[vis_sprite])
 
+    def test_03_sprite_stacking_cache_camera_and_render(self) -> None:
+        from pyforge25d.stacking import (
+            StackCamera,
+            StackedObject,
+            StackPrimitives,
+            StackRenderer,
+            VoxelSliceStack,
+        )
+
+        # 1. Spritesheet extraction (horizontal & vertical)
+        sheet_h = pygame.Surface((48, 16), pygame.SRCALPHA)
+        for i, col in enumerate(((255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255))):
+            pygame.draw.rect(sheet_h, col, (i * 16, 0, 16, 16))
+        st_h = VoxelSliceStack.from_spritesheet(sheet_h, 16, 16, horizontal=True)
+        self.assertEqual(len(st_h.slices), 3)
+        self.assertEqual(st_h.slices[1].get_at((8, 8))[:3], (0, 255, 0))
+
+        sheet_v = pygame.Surface((16, 64), pygame.SRCALPHA)
+        for i in range(4):
+            pygame.draw.rect(sheet_v, (40 + i * 50, 100, 180, 255), (0, i * 16, 16, 16))
+        st_v = VoxelSliceStack.from_spritesheet(sheet_v, 16, 16, horizontal=False)
+        self.assertEqual(len(st_v.slices), 4)
+
+        # 2. StackCamera world_to_screen <-> screen_to_world exact roundtrip
+        cam = StackCamera(x=12.0, y=-8.0, zoom=2.2, rotation=0.73, tilt=0.62)
+        sx, sy = cam.world_to_screen(28.5, 14.2, z=0.0, screen_size=(640, 360))
+        rx, ry = cam.screen_to_world(sx, sy, screen_size=(640, 360))
+        self.assertAlmostEqual(rx, 28.5, places=3)
+        self.assertAlmostEqual(ry, 14.2, places=3)
+
+        # 3. Review Focus #3: angle wrapping, empty stack, non-positive scale, and LRU cache cap
+        empty = VoxelSliceStack([])
+        self.assertEqual(empty.get_rotated_slices(-3.14, 1.0), [])
+        car = StackPrimitives.make_car()
+        self.assertEqual(car.get_rotated_slices(0.0, 0.0), [])
+        self.assertEqual(len(car.get_rotated_slices(-3.14159, 1.5)), len(car.slices))
+        self.assertEqual(len(car.get_rotated_slices(10.0 * math.pi, 1.5)), len(car.slices))
+
+        bounded = VoxelSliceStack(car.slices, angle_steps=360, max_cache_entries=32)
+        for k in range(200):
+            bounded.get_rotated_slices(k * 0.07, 1.0 + (k % 3) * 0.25)
+        self.assertLessEqual(len(bounded._cache), 32)
+
+        # 4. Depth sorting (foreground red stack occludes background blue stack) + full render
+        red_stack = VoxelSliceStack([pygame.Surface((16, 16), pygame.SRCALPHA) for _ in range(6)])
+        blue_stack = VoxelSliceStack([pygame.Surface((16, 16), pygame.SRCALPHA) for _ in range(6)])
+        for s in red_stack.slices:
+            s.fill((230, 40, 40, 255))
+        for s in blue_stack.slices:
+            s.fill((40, 70, 230, 255))
+
+        cam_flat = StackCamera(x=0.0, y=0.0, zoom=2.0, rotation=0.0, tilt=0.7)
+        obj_bg = StackedObject(blue_stack, x=0.0, y=-2.0, angle=0.0, scale=1.0)
+        obj_fg = StackedObject(red_stack, x=0.0, y=2.0, angle=0.0, scale=1.0)
+        surf = pygame.Surface((320, 180))
+        renderer = StackRenderer(ground_color=(30, 36, 48), grid_enabled=True)
+        stats = renderer.render(surf, cam_flat, [obj_fg, obj_bg, StackedObject(StackPrimitives.make_tree(), x=45.0, y=0.0), StackedObject(StackPrimitives.make_house(), x=-55.0, y=0.0), StackedObject(StackPrimitives.make_crate(), x=20.0, y=25.0)])
+        self.assertEqual(stats["objects_drawn"], 5)
+        # Center overlaps both bg & fg -> foreground red must be on top!
+        cx_px = surf.get_at((160, 90))[:3]
+        self.assertGreater(cx_px[0], cx_px[2] + 80)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
