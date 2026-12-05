@@ -1,0 +1,537 @@
+from __future__ import annotations
+
+import math
+from typing import Sequence
+import numpy as np
+import pygame
+
+from ..core.framebuffer import PixelBuffer
+from ..core.lighting import AmbientLight25D, Fog25D, PointLight25D, compute_point_lighting
+from ..core.texture import Texture25D
+from .camera import RayCamera
+from .grid_map import GridMap
+from .sprite import BillboardSprite
+
+
+class RaycasterRenderer:
+    """
+    High-performance 2.5D Raycasting Renderer (DOOM / Wolfenstein style) featuring:
+      - Textured DDA walls with side shading and animated recessed sliding doors
+      - Perspective floor & ceiling casting (or sky gradient)
+      - Linear distance fog & dynamic unshadowed `PointLight25D` sources (up to 16)
+      - Depth-sorted, per-column Z-buffered `BillboardSprite`s (including multi-angle sprites)
+      - Optional C99 acceleration with identical pure-NumPy fallback
+    """
+
+    def __init__(
+        self,
+        textures: dict[int, Texture25D],
+        render_scale: float = 0.5,
+        fog: Fog25D | None = None,
+        ambient: AmbientLight25D | None = None,
+        floor_casting: bool = True,
+        ceiling_casting: bool = True,
+        sky_colors: tuple[tuple[int, int, int], tuple[int, int, int]] = ((18, 26, 52), (54, 82, 126)),
+        use_native: bool = True,
+    ) -> None:
+        self.textures: dict[int, Texture25D] = dict(textures)
+        self.render_scale: float = max(0.15, min(1.0, float(render_scale)))
+        self.fog: Fog25D = fog if fog is not None else Fog25D(enabled=True, near=3.0, far=16.0)
+        self.ambient: AmbientLight25D = ambient if ambient is not None else AmbientLight25D()
+        self.floor_casting: bool = bool(floor_casting)
+        self.ceiling_casting: bool = bool(ceiling_casting)
+        self.sky_colors = sky_colors
+        self.use_native: bool = bool(use_native)
+        self._fb: PixelBuffer = PixelBuffer(320, 180)
+        self._z_buffer: np.ndarray = np.full((320,), 1e6, dtype=np.float32)
+        self._fallback_tex: Texture25D = Texture25D.solid(16, 16, (180, 180, 190))
+        self._tex_atlas_cache_key: tuple | None = None
+        self._tex_atlas_data: tuple | None = None
+
+    @property
+    def native_active(self) -> bool:
+        try:
+            from ..core.native_bridge import HAS_NATIVE_25D, NATIVE_25D_LIB
+            return bool(self.use_native and HAS_NATIVE_25D and NATIVE_25D_LIB is not None)
+        except Exception:
+            return False
+
+    def _get_tex(self, tid: int) -> Texture25D:
+        return self.textures.get(int(tid), self._fallback_tex)
+
+    def _prepare_native_textures(self) -> tuple:
+        items = sorted(self.textures.items(), key=lambda kv: kv[0])
+        key = tuple((k, id(v.rgb)) for k, v in items)
+        if self._tex_atlas_cache_key == key and self._tex_atlas_data is not None:
+            return self._tex_atlas_data
+        max_id = max((k for k, _ in items), default=0)
+        offsets = np.full((max_id + 1,), -1, dtype=np.int32)
+        widths = np.zeros((max_id + 1,), dtype=np.int32)
+        heights = np.zeros((max_id + 1,), dtype=np.int32)
+        chunks: list[np.ndarray] = []
+        cursor = 0
+        for tid, tex in items:
+            if tid < 0:
+                continue
+            flat = np.ascontiguousarray(tex.rgb, dtype=np.uint8).reshape(-1)
+            offsets[tid] = cursor
+            widths[tid] = tex.width
+            heights[tid] = tex.height
+            chunks.append(flat)
+            cursor += flat.size
+        atlas_rgb = np.concatenate(chunks) if chunks else np.zeros((3,), dtype=np.uint8)
+        self._tex_atlas_cache_key = key
+        self._tex_atlas_data = (atlas_rgb, offsets, widths, heights, max_id + 1)
+        return self._tex_atlas_data
+
+    def _pack_doors_and_lights(
+        self,
+        grid_map: GridMap,
+        lights: Sequence[PointLight25D],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        door_open = np.full((grid_map.height, grid_map.width), -1.0, dtype=np.float32)
+        door_tid = np.zeros((grid_map.height, grid_map.width), dtype=np.int32)
+        for (cx, cy), d in grid_map.doors.items():
+            if grid_map.in_bounds(cx, cy):
+                door_open[cy, cx] = float(d.open_amount)
+                door_tid[cy, cx] = int(d.texture_id)
+        n_l = min(16, len(lights))
+        light_arr = np.zeros((max(1, n_l), 7), dtype=np.float32)
+        for i in range(n_l):
+            lg = lights[i]
+            light_arr[i, 0] = float(lg.x)
+            light_arr[i, 1] = float(lg.y)
+            light_arr[i, 2] = max(1e-4, float(lg.radius))
+            light_arr[i, 3] = float(lg.intensity)
+            light_arr[i, 4] = lg.color[0] / 255.0
+            light_arr[i, 5] = lg.color[1] / 255.0
+            light_arr[i, 6] = lg.color[2] / 255.0
+        return door_open, door_tid, light_arr
+
+    def _draw_sky_and_floor_gradient(self, rgb: np.ndarray, horizon: int) -> None:
+        rh, rw, _ = rgb.shape
+        top_c = np.array(self.sky_colors[0], dtype=np.float32)
+        hor_c = np.array(self.sky_colors[1], dtype=np.float32)
+        h_clamped = max(0, min(rh, horizon))
+        if h_clamped > 0:
+            t = np.linspace(0.0, 1.0, h_clamped, dtype=np.float32)[:, None]
+            grad = np.clip(top_c * (1.0 - t) + hor_c * t, 0.0, 255.0).astype(np.uint8)
+            rgb[:h_clamped, :, :] = grad[:, None, :]
+        if h_clamped < rh:
+            fl_c = np.array(self.fog.color if self.fog.enabled else (48, 52, 60), dtype=np.uint8)
+            rgb[h_clamped:, :, :] = fl_c
+
+    def _render_numpy_core(
+        self,
+        rgb: np.ndarray,
+        z_buf: np.ndarray,
+        camera: RayCamera,
+        grid_map: GridMap,
+        lights: Sequence[PointLight25D],
+    ) -> None:
+        rh, rw, _ = rgb.shape
+        camera.clamp_state()
+        fov_rad = math.radians(max(20.0, min(140.0, float(camera.fov))))
+        plane_len = math.tan(fov_rad * 0.5)
+        focal_px = (rw * 0.5) / max(1e-5, plane_len)
+        horizon = int(round(rh * 0.5 + math.tan(camera.pitch) * (rh * 0.65)))
+
+        dir_x = math.cos(camera.angle)
+        dir_y = math.sin(camera.angle)
+        plane_x = -dir_y * plane_len
+        plane_y = dir_x * plane_len
+
+        self._draw_sky_and_floor_gradient(rgb, horizon)
+
+        # 1. Vectorized Floor & Ceiling Casting
+        col_norm = (2.0 * (np.arange(rw, dtype=np.float32) + 0.5) / rw) - 1.0
+        ray_dx = (dir_x + plane_x * col_norm).astype(np.float32)
+        ray_dy = (dir_y + plane_y * col_norm).astype(np.float32)
+
+        def _cast_plane(rows: np.ndarray, plane_z: float, tex_id: int) -> None:
+            if rows.size == 0:
+                return
+            tex = self._get_tex(tex_id)
+            p = np.abs(rows.astype(np.float32) - float(horizon))
+            p = np.maximum(p, 0.5)
+            row_dist = (plane_z * focal_px) / p  # (R,)
+            wx = camera.x + row_dist[:, None] * ray_dx[None, :]
+            wy = camera.y + row_dist[:, None] * ray_dy[None, :]
+            tx = (np.floor(wx * tex.width).astype(np.int32)) % tex.width
+            ty = (np.floor(wy * tex.height).astype(np.int32)) % tex.height
+            albedo = tex.rgb[ty, tx].astype(np.float32)
+            lit = compute_point_lighting(wx, wy, self.ambient, lights)
+            shaded = np.clip(albedo * lit, 0.0, 255.0)
+            if self.fog.enabled:
+                f = self.fog.factor(row_dist)[:, None, None]
+                fog_c = np.array(self.fog.color, dtype=np.float32)
+                shaded = shaded * (1.0 - f) + fog_c * f
+            rgb[rows, :, :] = np.clip(shaded, 0.0, 255.0).astype(np.uint8)
+
+        if self.floor_casting and horizon < rh:
+            f_start = max(0, horizon + 1)
+            _cast_plane(np.arange(f_start, rh, dtype=np.int32), camera.z_height, grid_map.default_floor_id)
+        if self.ceiling_casting and horizon > 0:
+            c_end = min(rh, horizon)
+            _cast_plane(np.arange(0, c_end, dtype=np.int32), 1.0 - camera.z_height, grid_map.default_ceiling_id)
+
+        # 2. Vectorized Batch-DDA Wall & Sliding Door Raycasting across all `rw` columns!
+        ox, oy = float(camera.x), float(camera.y)
+        mx = np.full((rw,), int(math.floor(ox)), dtype=np.int32)
+        my = np.full((rw,), int(math.floor(oy)), dtype=np.int32)
+
+        abs_dx = np.abs(ray_dx)
+        abs_dy = np.abs(ray_dy)
+        delta_x = np.where(abs_dx < 1e-12, 1e30, 1.0 / np.maximum(abs_dx, 1e-12)).astype(np.float32)
+        delta_y = np.where(abs_dy < 1e-12, 1e30, 1.0 / np.maximum(abs_dy, 1e-12)).astype(np.float32)
+
+        step_x = np.where(ray_dx < 0.0, -1, 1).astype(np.int32)
+        step_y = np.where(ray_dy < 0.0, -1, 1).astype(np.int32)
+        side_x = np.where(ray_dx < 0.0, (ox - mx) * delta_x, (mx + 1.0 - ox) * delta_x).astype(np.float32)
+        side_y = np.where(ray_dy < 0.0, (oy - my) * delta_y, (my + 1.0 - oy) * delta_y).astype(np.float32)
+
+        active = np.ones((rw,), dtype=bool)
+        hit_dist = np.full((rw,), 1e6, dtype=np.float32)
+        hit_side = np.zeros((rw,), dtype=np.int32)
+        hit_tid = np.zeros((rw,), dtype=np.int32)
+        hit_u = np.zeros((rw,), dtype=np.float32)
+        hit_wx = np.zeros((rw,), dtype=np.float32)
+        hit_wy = np.zeros((rw,), dtype=np.float32)
+
+        # Handle camera starting inside a solid wall safely
+        if grid_map.in_bounds(int(mx[0]), int(my[0])) and int(grid_map.grid[my[0], mx[0]]) > 0:
+            hit_dist[:] = 0.05
+            hit_tid[:] = int(grid_map.grid[my[0], mx[0]])
+            hit_wx[:] = ox
+            hit_wy[:] = oy
+            active[:] = False
+
+        door_open_grid, door_tid_grid, _ = self._pack_doors_and_lights(grid_map, lights)
+        has_doors = len(grid_map.doors) > 0
+        gw, gh = grid_map.width, grid_map.height
+        grid = grid_map.grid
+        max_dist = max(24.0, float(self.fog.far) + 4.0) if self.fog.enabled else 48.0
+        max_steps = int(max_dist * 2.5) + 12
+
+        for _ in range(max_steps):
+            if not np.any(active):
+                break
+            idx = np.flatnonzero(active)
+            go_x = side_x[idx] < side_y[idx]
+            step_dist = np.where(go_x, side_x[idx], side_y[idx])
+            side_x[idx] = np.where(go_x, side_x[idx] + delta_x[idx], side_x[idx])
+            side_y[idx] = np.where(go_x, side_y[idx], side_y[idx] + delta_y[idx])
+            mx[idx] = np.where(go_x, mx[idx] + step_x[idx], mx[idx])
+            my[idx] = np.where(go_x, my[idx], my[idx] + step_y[idx])
+            s_cur = np.where(go_x, 0, 1).astype(np.int32)
+
+            oob = (mx[idx] < 0) | (mx[idx] >= gw) | (my[idx] < 0) | (my[idx] >= gh) | (step_dist > max_dist)
+            if np.any(oob):
+                active[idx[oob]] = False
+                keep = ~oob
+                idx = idx[keep]
+                if idx.size == 0:
+                    continue
+                step_dist = step_dist[keep]
+                s_cur = s_cur[keep]
+
+            c_mx = mx[idx]
+            c_my = my[idx]
+            vals = grid[c_my, c_mx]
+            is_wall = vals > 0
+            if np.any(is_wall):
+                w_idx = idx[is_wall]
+                w_dist = np.maximum(1e-4, step_dist[is_wall])
+                w_side = s_cur[is_wall]
+                w_wx = ox + w_dist * ray_dx[w_idx]
+                w_wy = oy + w_dist * ray_dy[w_idx]
+                w_pos = np.where(w_side == 0, w_wy, w_wx)
+                hit_dist[w_idx] = w_dist
+                hit_side[w_idx] = w_side
+                hit_tid[w_idx] = vals[is_wall]
+                hit_u[w_idx] = w_pos - np.floor(w_pos)
+                hit_wx[w_idx] = w_wx
+                hit_wy[w_idx] = w_wy
+                active[w_idx] = False
+
+            if has_doors:
+                rem_mask = ~is_wall
+                if np.any(rem_mask):
+                    d_idx = idx[rem_mask]
+                    d_mx = c_mx[rem_mask]
+                    d_my = c_my[rem_mask]
+                    d_open = door_open_grid[d_my, d_mx]
+                    in_door = (d_open >= 0.0) & (d_open < 0.999)
+                    if np.any(in_door):
+                        di = d_idx[in_door]
+                        dmx = d_mx[in_door]
+                        dmy = d_my[in_door]
+                        do = d_open[in_door]
+                        ds = s_cur[rem_mask][in_door]
+                        dx_d = ray_dx[di]
+                        dy_d = ray_dy[di]
+                        t_mid = np.where(
+                            ds == 0,
+                            (dmx + 0.5 - ox) / np.where(np.abs(dx_d) > 1e-12, dx_d, 1e-12),
+                            (dmy + 0.5 - oy) / np.where(np.abs(dy_d) > 1e-12, dy_d, 1e-12),
+                        )
+                        coord = np.where(ds == 0, oy + t_mid * dy_d, ox + t_mid * dx_d)
+                        cell_min = np.where(ds == 0, dmy, dmx)
+                        u_loc = coord - cell_min
+                        hit_d = (t_mid > 0.0) & (t_mid <= max_dist) & (u_loc >= do) & (u_loc < 1.0)
+                        if np.any(hit_d):
+                            hi = di[hit_d]
+                            ht = np.maximum(1e-4, t_mid[hit_d])
+                            hit_dist[hi] = ht
+                            hit_side[hi] = ds[hit_d]
+                            hit_tid[hi] = door_tid_grid[dmy[hit_d], dmx[hit_d]]
+                            hit_u[hi] = u_loc[hit_d] - do[hit_d]
+                            hit_wx[hi] = ox + ht * ray_dx[hi]
+                            hit_wy[hi] = oy + ht * ray_dy[hi]
+                            active[hi] = False
+
+        z_buf[:] = hit_dist
+
+        # 3. Rasterize Wall Columns vectorized by Texture ID!
+        valid_cols = np.flatnonzero(hit_tid > 0)
+        if valid_cols.size == 0:
+            return
+
+        # Precompute per-column lighting & fog once (O(rw), super fast!)
+        col_lit = compute_point_lighting(hit_wx[valid_cols], hit_wy[valid_cols], self.ambient, lights)
+        side_mul = np.where(hit_side[valid_cols] == 1, 0.78, 1.0).astype(np.float32)[:, None]
+        col_lit *= side_mul
+        col_fog = self.fog.factor(hit_dist[valid_cols]).astype(np.float32)[:, None] if self.fog.enabled else np.zeros((valid_cols.size, 1), dtype=np.float32)
+        fog_c = np.array(self.fog.color, dtype=np.float32)
+
+        top_f = horizon - (1.0 - camera.z_height) * (focal_px / hit_dist[valid_cols])
+        bot_f = horizon + camera.z_height * (focal_px / hit_dist[valid_cols])
+        line_h = np.maximum(1.0, bot_f - top_f)
+        y0_arr = np.clip(np.floor(top_f).astype(np.int32), 0, rh)
+        y1_arr = np.clip(np.ceil(bot_f).astype(np.int32), 0, rh)
+
+        for ci in range(valid_cols.size):
+            col = int(valid_cols[ci])
+            y0 = int(y0_arr[ci])
+            y1 = int(y1_arr[ci])
+            if y1 <= y0:
+                continue
+            tex = self._get_tex(int(hit_tid[col]))
+            tx = int(hit_u[col] * tex.width) % tex.width
+            ys = np.arange(y0, y1, dtype=np.float32)
+            ty = np.clip(((ys - top_f[ci]) * (tex.height / line_h[ci])).astype(np.int32), 0, tex.height - 1)
+            col_rgb = tex.rgb[ty, tx].astype(np.float32) * col_lit[ci]
+            f_val = float(col_fog[ci, 0])
+            if f_val > 0.0:
+                col_rgb = col_rgb * (1.0 - f_val) + fog_c * f_val
+            rgb[y0:y1, col, :] = np.clip(col_rgb, 0.0, 255.0).astype(np.uint8)
+
+    def _render_sprites(
+        self,
+        rgb: np.ndarray,
+        z_buf: np.ndarray,
+        camera: RayCamera,
+        sprites: Sequence[BillboardSprite],
+        lights: Sequence[PointLight25D],
+    ) -> int:
+        if not sprites:
+            return 0
+        rh, rw, _ = rgb.shape
+        fov_rad = math.radians(max(20.0, min(140.0, float(camera.fov))))
+        plane_len = math.tan(fov_rad * 0.5)
+        focal_px = (rw * 0.5) / max(1e-5, plane_len)
+        horizon = int(round(rh * 0.5 + math.tan(camera.pitch) * (rh * 0.65)))
+
+        dir_x = math.cos(camera.angle)
+        dir_y = math.sin(camera.angle)
+        inv_plane = 1.0 / max(1e-5, plane_len)
+
+        # Sort back-to-front by squared distance
+        ordered: list[tuple[float, BillboardSprite]] = []
+        for sp in sprites:
+            if not sp.visible:
+                continue
+            dx = sp.x - camera.x
+            dy = sp.y - camera.y
+            ordered.append((dx * dx + dy * dy, sp))
+        ordered.sort(key=lambda it: it[0], reverse=True)
+
+        drawn = 0
+        fog_c = np.array(self.fog.color, dtype=np.float32)
+        for _, sp in ordered:
+            sx = sp.x - camera.x
+            sy = sp.y - camera.y
+            # Camera space projection: depth along forward (dir_x, dir_y), lateral along right (-dir_y, dir_x)
+            trans_y = sx * dir_x + sy * dir_y
+            trans_x = (-sx * dir_y + sy * dir_x) * inv_plane
+            if trans_y <= 0.12:
+                continue
+
+            screen_cx = (rw * 0.5) * (1.0 + trans_x / trans_y)
+            spr_h = abs((focal_px / trans_y) * float(sp.scale_h))
+            spr_w = abs((focal_px / trans_y) * float(sp.scale_w))
+            if spr_w < 1.0 or spr_h < 1.0:
+                continue
+
+            # Bottom sits at world z = sp.z relative to eye z_height
+            bot_y = horizon + (camera.z_height - float(sp.z)) * (focal_px / trans_y)
+            top_y = bot_y - spr_h
+            x0 = max(0, int(math.floor(screen_cx - spr_w * 0.5)))
+            x1 = min(rw, int(math.ceil(screen_cx + spr_w * 0.5)))
+            y0 = max(0, int(math.floor(top_y)))
+            y1 = min(rh, int(math.ceil(bot_y)))
+            if x1 <= x0 or y1 <= y0:
+                continue
+
+            vis_cols_rel = np.flatnonzero(trans_y < z_buf[x0:x1])
+            if vis_cols_rel.size == 0:
+                continue
+            vis_cols = x0 + vis_cols_rel
+
+            tex = sp.select_texture(camera.x, camera.y)
+            tx = np.clip(((vis_cols.astype(np.float32) - (screen_cx - spr_w * 0.5)) * (tex.width / spr_w)).astype(np.int32), 0, tex.width - 1)
+            ys = np.arange(y0, y1, dtype=np.float32)
+            ty = np.clip(((ys - top_y) * (tex.height / spr_h)).astype(np.int32), 0, tex.height - 1)
+
+            patch_rgb = tex.rgb[ty[:, None], tx[None, :]].astype(np.float32)
+            lit = compute_point_lighting(float(sp.x), float(sp.y), self.ambient, lights)
+            if sp.emissive > 0.0:
+                lit = np.maximum(lit, float(sp.emissive))
+            patch_rgb = np.clip(patch_rgb * lit[None, None, :], 0.0, 255.0)
+            if self.fog.enabled:
+                f_val = float(self.fog.factor(trans_y))
+                if f_val > 0.0:
+                    patch_rgb = patch_rgb * (1.0 - f_val) + fog_c * f_val
+            patch_u8 = np.clip(patch_rgb, 0.0, 255.0).astype(np.uint8)
+
+            if tex.alpha is not None:
+                mask = tex.alpha[ty[:, None], tx[None, :]] >= 128
+                dest = rgb[y0:y1, vis_cols, :]
+                dest[mask] = patch_u8[mask]
+                rgb[y0:y1, vis_cols, :] = dest
+            else:
+                rgb[y0:y1, vis_cols, :] = patch_u8
+            drawn += 1
+
+        return drawn
+
+    def render(
+        self,
+        screen: pygame.Surface,
+        camera: RayCamera,
+        grid_map: GridMap,
+        sprites: Sequence[BillboardSprite] = (),
+        lights: Sequence[PointLight25D] = (),
+    ) -> dict[str, int | bool]:
+        sw, sh = screen.get_size()
+        rw = max(32, int(round(sw * self.render_scale)))
+        rh = max(24, int(round(sh * self.render_scale)))
+        self._fb.resize(rw, rh)
+        if self._z_buffer.size != rw:
+            self._z_buffer = np.full((rw,), 1e6, dtype=np.float32)
+
+        used_native = False
+        if self.native_active:
+            from ..core.native_bridge import NATIVE_25D_LIB
+            atlas_rgb, offsets, widths, heights, n_tids = self._prepare_native_textures()
+            door_open, door_tid, light_arr = self._pack_doors_and_lights(grid_map, lights)
+            n_lights = min(16, len(lights))
+            camera.clamp_state()
+            self._draw_sky_and_floor_gradient(
+                self._fb.rgb,
+                int(round(rh * 0.5 + math.tan(camera.pitch) * (rh * 0.65))),
+            )
+            NATIVE_25D_LIB.pf25d_render_raycast(
+                self._fb.rgb.ctypes.data,
+                self._z_buffer.ctypes.data,
+                rw,
+                rh,
+                grid_map.grid.ctypes.data,
+                door_open.ctypes.data,
+                door_tid.ctypes.data,
+                grid_map.width,
+                grid_map.height,
+                int(grid_map.default_floor_id),
+                int(grid_map.default_ceiling_id),
+                1 if self.floor_casting else 0,
+                1 if self.ceiling_casting else 0,
+                float(camera.x),
+                float(camera.y),
+                float(camera.angle),
+                float(camera.pitch),
+                float(camera.z_height),
+                float(camera.fov),
+                1 if self.fog.enabled else 0,
+                float(self.fog.near),
+                float(self.fog.far),
+                float(self.fog.color[0]),
+                float(self.fog.color[1]),
+                float(self.fog.color[2]),
+                float(self.ambient.intensity),
+                float(self.ambient.color[0] / 255.0),
+                float(self.ambient.color[1] / 255.0),
+                float(self.ambient.color[2] / 255.0),
+                n_lights,
+                light_arr.ctypes.data,
+                atlas_rgb.ctypes.data,
+                offsets.ctypes.data,
+                widths.ctypes.data,
+                heights.ctypes.data,
+                n_tids,
+            )
+            used_native = True
+        else:
+            self._render_numpy_core(self._fb.rgb, self._z_buffer, camera, grid_map, lights)
+
+        sprites_drawn = self._render_sprites(self._fb.rgb, self._z_buffer, camera, sprites, lights)
+        self._fb.blit_to(screen)
+        return {"columns": rw, "sprites_drawn": sprites_drawn, "native": used_native}
+
+    def draw_minimap(
+        self,
+        screen: pygame.Surface,
+        camera: RayCamera,
+        grid_map: GridMap,
+        rect: pygame.Rect,
+        sprites: Sequence[BillboardSprite] = (),
+    ) -> None:
+        """Draw a crisp translucent top-down tactical minimap showing walls, doors, sprites, and camera FOV."""
+        r = pygame.Rect(rect)
+        if r.width < 16 or r.height < 16:
+            return
+        surf = pygame.Surface((r.width, r.height), pygame.SRCALPHA)
+        pygame.draw.rect(surf, (10, 14, 24, 200), (0, 0, r.width, r.height), border_radius=6)
+        pad = 4
+        cell_w = (r.width - pad * 2) / max(1, grid_map.width)
+        cell_h = (r.height - pad * 2) / max(1, grid_map.height)
+
+        for cy in range(grid_map.height):
+            for cx in range(grid_map.width):
+                rx = pad + cx * cell_w
+                ry = pad + cy * cell_h
+                val = int(grid_map.grid[cy, cx])
+                if val > 0:
+                    pygame.draw.rect(surf, (108, 124, 152, 235), (rx, ry, max(1, cell_w - 0.5), max(1, cell_h - 0.5)))
+                elif (cx, cy) in grid_map.doors:
+                    d = grid_map.doors[(cx, cy)]
+                    col = (56, 208, 246, 235) if d.open_amount < 0.75 else (44, 118, 92, 180)
+                    pygame.draw.rect(surf, col, (rx, ry, max(1, cell_w - 0.5), max(1, cell_h - 0.5)))
+
+        for sp in sprites:
+            if not sp.visible:
+                continue
+            sx = int(pad + sp.x * cell_w)
+            sy = int(pad + sp.y * cell_h)
+            pygame.draw.circle(surf, (250, 204, 56, 240), (sx, sy), max(2, int(min(cell_w, cell_h) * 0.25)))
+
+        px = pad + camera.x * cell_w
+        py = pad + camera.y * cell_h
+        half_fov = math.radians(camera.fov) * 0.5
+        cone_len = min(cell_w, cell_h) * 2.4
+        for da in (-half_fov, half_fov):
+            ex = px + math.cos(camera.angle + da) * cone_len
+            ey = py + math.sin(camera.angle + da) * cone_len
+            pygame.draw.line(surf, (118, 242, 255, 190), (px, py), (ex, ey), 1)
+        pygame.draw.circle(surf, (74, 222, 128, 255), (int(px), int(py)), max(3, int(min(cell_w, cell_h) * 0.3)))
+        pygame.draw.rect(surf, (56, 189, 248, 230), (0, 0, r.width, r.height), 2, border_radius=6)
+        screen.blit(surf, r.topleft)
