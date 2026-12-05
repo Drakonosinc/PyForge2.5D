@@ -360,6 +360,62 @@ class TestPyForge25D(unittest.TestCase):
         road_px = surf.get_at((160, 170))[:3]
         self.assertLess(road_px[0], 140)
 
+    def test_05_isometric_projection_picking_elevation_and_lighting(self) -> None:
+        from pyforge25d.core import AmbientLight25D, PointLight25D, ProceduralTextures
+        from pyforge25d.isometric import IsoCamera, IsoEntity, IsoMap, IsoRenderer, IsoTile
+
+        # 1. Exact grid_to_screen <-> screen_to_grid roundtrip (including fractional & z > 0)
+        cam = IsoCamera(x=3.0, y=3.0, zoom=1.2, tile_w=64, tile_h=32, elevation_px=24)
+        for gx, gy, z in ((0.0, 0.0, 0.0), (4.5, 2.25, 0.0), (5.0, 3.0, 2.0)):
+            sx, sy = cam.grid_to_screen(gx, gy, z=z, screen_size=(640, 360))
+            rx, ry = cam.screen_to_grid(sx, sy, z=z, screen_size=(640, 360))
+            self.assertAlmostEqual(rx, gx, places=3)
+            self.assertAlmostEqual(ry, gy, places=3)
+
+        # 2. Unit-stacked elevation columns + bridge overhang + get_highest_tile
+        imap = IsoMap()
+        grass = ProceduralTextures.grass(32)
+        stone = ProceduralTextures.stone(32)
+        wood = ProceduralTextures.wood(32)
+        for gx in range(6):
+            for gy in range(6):
+                imap.set_column(gx, gy, height=1, top_texture=grass, side_texture=stone)
+        imap.set_column(3, 3, height=3, top_texture=stone, side_texture=stone)
+        # Sparse elevated bridge block leaving z=1 empty underneath!
+        imap.set_tile(2, 3, 2, IsoTile(2, 3, 2, top_texture=wood, side_left_texture=wood, side_right_texture=wood))
+        self.assertEqual(imap.get_highest_tile(3, 3).z, 2)
+        self.assertIsNone(imap.get_tile(2, 3, 1))
+        self.assertIsNotNone(imap.get_tile(2, 3, 2))
+
+        # 3. Review Focus #5: Elevated foreground tile picking wins over lower tile behind it; empty sky -> None
+        # Top center of tile (3,3,z=2) sits at grid (3.5, 3.5, z=3.0)
+        pick_sx, pick_sy = cam.grid_to_screen(3.5, 3.5, z=3.0, screen_size=(640, 360))
+        picked = cam.pick_tile(pick_sx, pick_sy, imap, screen_size=(640, 360))
+        self.assertIsNotNone(picked)
+        self.assertEqual((picked.gx, picked.gy, picked.z), (3, 3, 2))
+        self.assertIsNone(cam.pick_tile(2.0, 2.0, imap, screen_size=(640, 360)))
+
+        # 4. Cached textured IsoRenderer with fractional IsoEntity, AmbientLight25D, PointLight25D & highlight
+        ent = IsoEntity(gx=1.35, gy=2.75, z=1.0, texture=ProceduralTextures.orb_sprite(32), scale=0.85)
+        surf_dark = pygame.Surface((320, 180))
+        surf_lit = pygame.Surface((320, 180))
+        renderer = IsoRenderer(bg_color=(14, 18, 28), ambient=AmbientLight25D(intensity=0.25))
+        s_dark = renderer.render(surf_dark, cam, imap, entities=[ent], lights=[], highlight_tile=picked)
+        s_lit = renderer.render(
+            surf_lit,
+            cam,
+            imap,
+            entities=[ent],
+            lights=[PointLight25D(x=3.5, y=3.5, radius=5.0, intensity=1.4, color=(255, 220, 140))],
+            highlight_tile=picked,
+        )
+        self.assertGreater(s_dark["tiles_drawn"], 30)
+        self.assertEqual(s_dark["entities_drawn"], 1)
+        self.assertGreater(len(renderer._face_cache), 0)
+        mean_dark = float(pygame.surfarray.array3d(surf_dark).mean())
+        mean_lit = float(pygame.surfarray.array3d(surf_lit).mean())
+        self.assertGreater(mean_lit, mean_dark + 5.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
