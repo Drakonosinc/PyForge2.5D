@@ -181,16 +181,16 @@ class Mode7Renderer:
                 continue
 
             tex = sp.texture
+            src_rgb = tex.rgb
+            if self.fog.enabled:
+                f = float(self.fog.factor(depth))
+                if f > 0.0:
+                    src_rgb = np.clip(src_rgb.astype(np.float32) * (1.0 - f) + fog_c * f, 0.0, 255.0).astype(np.uint8)
             xs = np.arange(x0, x1, dtype=np.float32)
             ys = np.arange(y0, y1, dtype=np.float32)
             tx = np.clip(((xs - (screen_cx - spr_px * 0.5)) * (tex.width / spr_px)).astype(np.int32), 0, tex.width - 1)
             ty = np.clip(((ys - top_y) * (tex.height / spr_px)).astype(np.int32), 0, tex.height - 1)
-            patch = tex.rgb[ty[:, None], tx[None, :]].astype(np.float32)
-            if self.fog.enabled:
-                f = float(self.fog.factor(depth))
-                if f > 0.0:
-                    patch = patch * (1.0 - f) + fog_c * f
-            patch_u8 = np.clip(patch, 0.0, 255.0).astype(np.uint8)
+            patch_u8 = src_rgb[ty[:, None], tx[None, :]]
             if tex.alpha is not None:
                 mask = tex.alpha[ty[:, None], tx[None, :]] >= 128
                 dest = rgb[y0:y1, x0:x1, :]

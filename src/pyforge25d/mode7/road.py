@@ -263,7 +263,7 @@ class PseudoRoadRenderer:
             # Render roadside billboard props clipped cleanly above hill crests (`clip_y`)
             if seg.props:
                 for prop in seg.props:
-                    dest_w = int(sc1 * prop.scale * 950.0 * half_w / max(1.0, seg.road_width * 0.5))
+                    dest_w = int(sw1 * 0.54 * float(prop.scale))
                     dest_h = dest_w
                     if dest_w < 3 or dest_w > sw * 2:
                         continue

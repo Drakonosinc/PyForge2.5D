@@ -416,6 +416,93 @@ class TestPyForge25D(unittest.TestCase):
         mean_lit = float(pygame.surfarray.array3d(surf_lit).mean())
         self.assertGreater(mean_lit, mean_dark + 5.0)
 
+    def test_06_native_c99_vs_numpy_parity_and_public_exports(self) -> None:
+        import pyforge25d
+        from pyforge25d.core import HAS_NATIVE_25D, build_native_25d
+
+        # 1. Verify clean top-level re-exports
+        self.assertEqual(pyforge25d.__version__, "1.0.0")
+        for sym in (
+            "Texture25D",
+            "ProceduralTextures",
+            "Fog25D",
+            "AmbientLight25D",
+            "PointLight25D",
+            "PixelBuffer",
+            "HAS_NATIVE_25D",
+            "GridMap",
+            "RayCamera",
+            "FirstPerson25DController",
+            "BillboardSprite",
+            "RaycasterRenderer",
+            "VoxelSliceStack",
+            "StackPrimitives",
+            "StackCamera",
+            "StackedObject",
+            "StackRenderer",
+            "Mode7Camera",
+            "Mode7Sprite",
+            "Mode7Renderer",
+            "RoadTrack",
+            "PseudoRoadRenderer",
+            "IsoTile",
+            "IsoEntity",
+            "IsoMap",
+            "IsoCamera",
+            "IsoRenderer",
+        ):
+            self.assertTrue(hasattr(pyforge25d, sym), f"Missing top-level export: {sym}")
+
+        # 2. C99 vs NumPy visual parity check (<= 6.0 mean abs RGB diff out of 255) when native is active!
+        if not HAS_NATIVE_25D:
+            build_native_25d(force=False)
+
+        if pyforge25d.HAS_NATIVE_25D:
+            # 2a. Raycaster parity (walls + sliding door + floor/ceiling + dynamic point light + fog)
+            raw = [
+                [1, 1, 1, 1, 1, 1],
+                [1, 0, 0, 0, 0, 1],
+                [1, 0, 0, 1, 0, 1],
+                [1, 0, 0, 0, 0, 1],
+                [1, 1, 1, 1, 1, 1],
+            ]
+            gmap = pyforge25d.GridMap(raw, default_floor_id=3, default_ceiling_id=4)
+            gmap.add_door(3, 3, texture_id=2, open_amount=0.35)
+            tex = {
+                1: pyforge25d.ProceduralTextures.brick(32),
+                2: pyforge25d.ProceduralTextures.door_metal(32),
+                3: pyforge25d.ProceduralTextures.tile_floor(32),
+                4: pyforge25d.ProceduralTextures.stone(32),
+            }
+            cam = pyforge25d.RayCamera(x=1.6, y=2.7, angle=0.35, pitch=0.05, z_height=0.5, fov=66.0)
+            fog = pyforge25d.Fog25D(enabled=True, color=(18, 22, 34), near=2.0, far=12.0)
+            amb = pyforge25d.AmbientLight25D(intensity=0.35)
+            lights = [pyforge25d.PointLight25D(x=2.4, y=2.5, radius=4.5, intensity=1.2, color=(255, 210, 140))]
+
+            s_np = pygame.Surface((320, 180))
+            s_c99 = pygame.Surface((320, 180))
+            r_np = pyforge25d.RaycasterRenderer(tex, render_scale=0.5, fog=fog, ambient=amb, use_native=False)
+            r_c99 = pyforge25d.RaycasterRenderer(tex, render_scale=0.5, fog=fog, ambient=amb, use_native=True)
+            st_np = r_np.render(s_np, cam, gmap, lights=lights)
+            st_c99 = r_c99.render(s_c99, cam, gmap, lights=lights)
+            self.assertFalse(st_np["native"])
+            self.assertTrue(st_c99["native"])
+            diff_ray = float(np.abs(pygame.surfarray.array3d(s_np).astype(np.float32) - pygame.surfarray.array3d(s_c99).astype(np.float32)).mean())
+            self.assertLessEqual(diff_ray, 6.0, f"Raycaster C99 vs NumPy mean diff too high: {diff_ray:.2f}")
+
+            # 2b. Mode-7 parity (wrapped plane + fog)
+            g_tex = pyforge25d.ProceduralTextures.checker(64)
+            m7_cam = pyforge25d.Mode7Camera(x=40.0, y=24.0, height=30.0, angle=0.42, pitch=0.04, fov=70.0)
+            m7_fog = pyforge25d.Fog25D(enabled=True, color=(150, 195, 240), near=80.0, far=380.0)
+            m_np = pyforge25d.Mode7Renderer(g_tex, render_scale=0.5, wrap=True, fog=m7_fog, use_native=False)
+            m_c99 = pyforge25d.Mode7Renderer(g_tex, render_scale=0.5, wrap=True, fog=m7_fog, use_native=True)
+            ms_np = m_np.render(s_np, m7_cam)
+            ms_c99 = m_c99.render(s_c99, m7_cam)
+            self.assertFalse(ms_np["native"])
+            self.assertTrue(ms_c99["native"])
+            diff_m7 = float(np.abs(pygame.surfarray.array3d(s_np).astype(np.float32) - pygame.surfarray.array3d(s_c99).astype(np.float32)).mean())
+            self.assertLessEqual(diff_m7, 6.0, f"Mode-7 C99 vs NumPy mean diff too high: {diff_m7:.2f}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

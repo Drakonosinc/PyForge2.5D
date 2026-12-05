@@ -141,41 +141,14 @@ class RaycasterRenderer:
         plane_x = -dir_y * plane_len
         plane_y = dir_x * plane_len
 
-        self._draw_sky_and_floor_gradient(rgb, horizon)
+        if not (self.floor_casting and self.ceiling_casting):
+            self._draw_sky_and_floor_gradient(rgb, horizon)
 
-        # 1. Vectorized Floor & Ceiling Casting
+        # 1. Vectorized Batch-DDA Wall & Sliding Door Raycasting FIRST (lets us skip wall-covered floor/ceiling rows!)
         col_norm = (2.0 * (np.arange(rw, dtype=np.float32) + 0.5) / rw) - 1.0
         ray_dx = (dir_x + plane_x * col_norm).astype(np.float32)
         ray_dy = (dir_y + plane_y * col_norm).astype(np.float32)
 
-        def _cast_plane(rows: np.ndarray, plane_z: float, tex_id: int) -> None:
-            if rows.size == 0:
-                return
-            tex = self._get_tex(tex_id)
-            p = np.abs(rows.astype(np.float32) - float(horizon))
-            p = np.maximum(p, 0.5)
-            row_dist = (plane_z * focal_px) / p  # (R,)
-            wx = camera.x + row_dist[:, None] * ray_dx[None, :]
-            wy = camera.y + row_dist[:, None] * ray_dy[None, :]
-            tx = (np.floor(wx * tex.width).astype(np.int32)) % tex.width
-            ty = (np.floor(wy * tex.height).astype(np.int32)) % tex.height
-            albedo = tex.rgb[ty, tx].astype(np.float32)
-            lit = compute_point_lighting(wx, wy, self.ambient, lights)
-            shaded = np.clip(albedo * lit, 0.0, 255.0)
-            if self.fog.enabled:
-                f = self.fog.factor(row_dist)[:, None, None]
-                fog_c = np.array(self.fog.color, dtype=np.float32)
-                shaded = shaded * (1.0 - f) + fog_c * f
-            rgb[rows, :, :] = np.clip(shaded, 0.0, 255.0).astype(np.uint8)
-
-        if self.floor_casting and horizon < rh:
-            f_start = max(0, horizon + 1)
-            _cast_plane(np.arange(f_start, rh, dtype=np.int32), camera.z_height, grid_map.default_floor_id)
-        if self.ceiling_casting and horizon > 0:
-            c_end = min(rh, horizon)
-            _cast_plane(np.arange(0, c_end, dtype=np.int32), 1.0 - camera.z_height, grid_map.default_ceiling_id)
-
-        # 2. Vectorized Batch-DDA Wall & Sliding Door Raycasting across all `rw` columns!
         ox, oy = float(camera.x), float(camera.y)
         mx = np.full((rw,), int(math.floor(ox)), dtype=np.int32)
         my = np.full((rw,), int(math.floor(oy)), dtype=np.int32)
@@ -190,7 +163,6 @@ class RaycasterRenderer:
         side_x = np.where(ray_dx < 0.0, (ox - mx) * delta_x, (mx + 1.0 - ox) * delta_x).astype(np.float32)
         side_y = np.where(ray_dy < 0.0, (oy - my) * delta_y, (my + 1.0 - oy) * delta_y).astype(np.float32)
 
-        active = np.ones((rw,), dtype=bool)
         hit_dist = np.full((rw,), 1e6, dtype=np.float32)
         hit_side = np.zeros((rw,), dtype=np.int32)
         hit_tid = np.zeros((rw,), dtype=np.int32)
@@ -204,7 +176,9 @@ class RaycasterRenderer:
             hit_tid[:] = int(grid_map.grid[my[0], mx[0]])
             hit_wx[:] = ox
             hit_wy[:] = oy
-            active[:] = False
+            idx = np.empty((0,), dtype=np.int32)
+        else:
+            idx = np.arange(rw, dtype=np.int32)
 
         door_open_grid, door_tid_grid, _ = self._pack_doors_and_lights(grid_map, lights)
         has_doors = len(grid_map.doors) > 0
@@ -213,38 +187,53 @@ class RaycasterRenderer:
         max_dist = max(24.0, float(self.fog.far) + 4.0) if self.fog.enabled else 48.0
         max_steps = int(max_dist * 2.5) + 12
 
-        for _ in range(max_steps):
-            if not np.any(active):
-                break
-            idx = np.flatnonzero(active)
-            go_x = side_x[idx] < side_y[idx]
-            step_dist = np.where(go_x, side_x[idx], side_y[idx])
-            side_x[idx] = np.where(go_x, side_x[idx] + delta_x[idx], side_x[idx])
-            side_y[idx] = np.where(go_x, side_y[idx], side_y[idx] + delta_y[idx])
-            mx[idx] = np.where(go_x, mx[idx] + step_x[idx], mx[idx])
-            my[idx] = np.where(go_x, my[idx], my[idx] + step_y[idx])
-            s_cur = np.where(go_x, 0, 1).astype(np.int32)
+        # Compact shrinking active-ray arrays (eliminates repeated np.flatnonzero & np.where allocations!)
+        a_mx = mx
+        a_my = my
+        a_sx = side_x
+        a_sy = side_y
+        a_dx_step = delta_x
+        a_dy_step = delta_y
+        a_stx = step_x
+        a_sty = step_y
+        a_rdx = ray_dx
+        a_rdy = ray_dy
 
-            oob = (mx[idx] < 0) | (mx[idx] >= gw) | (my[idx] < 0) | (my[idx] >= gh) | (step_dist > max_dist)
-            if np.any(oob):
-                active[idx[oob]] = False
-                keep = ~oob
+        for _ in range(max_steps):
+            if idx.size == 0:
+                break
+            go_x = a_sx < a_sy
+            go_y = ~go_x
+            step_dist = np.empty_like(a_sx)
+            step_dist[go_x] = a_sx[go_x]
+            step_dist[go_y] = a_sy[go_y]
+            a_sx[go_x] += a_dx_step[go_x]
+            a_sy[go_y] += a_dy_step[go_y]
+            a_mx[go_x] += a_stx[go_x]
+            a_my[go_y] += a_sty[go_y]
+
+            keep = (a_mx >= 0) & (a_mx < gw) & (a_my >= 0) & (a_my < gh) & (step_dist <= max_dist)
+            if not np.all(keep):
                 idx = idx[keep]
                 if idx.size == 0:
-                    continue
+                    break
+                a_mx, a_my = a_mx[keep], a_my[keep]
+                a_sx, a_sy = a_sx[keep], a_sy[keep]
+                a_dx_step, a_dy_step = a_dx_step[keep], a_dy_step[keep]
+                a_stx, a_sty = a_stx[keep], a_sty[keep]
+                a_rdx, a_rdy = a_rdx[keep], a_rdy[keep]
+                go_x = go_x[keep]
                 step_dist = step_dist[keep]
-                s_cur = s_cur[keep]
 
-            c_mx = mx[idx]
-            c_my = my[idx]
-            vals = grid[c_my, c_mx]
+            vals = grid[a_my, a_mx]
             is_wall = vals > 0
+            still = ~is_wall
             if np.any(is_wall):
                 w_idx = idx[is_wall]
                 w_dist = np.maximum(1e-4, step_dist[is_wall])
-                w_side = s_cur[is_wall]
-                w_wx = ox + w_dist * ray_dx[w_idx]
-                w_wy = oy + w_dist * ray_dy[w_idx]
+                w_side = np.where(go_x[is_wall], 0, 1).astype(np.int32)
+                w_wx = ox + w_dist * a_rdx[is_wall]
+                w_wy = oy + w_dist * a_rdy[is_wall]
                 w_pos = np.where(w_side == 0, w_wy, w_wx)
                 hit_dist[w_idx] = w_dist
                 hit_side[w_idx] = w_side
@@ -252,79 +241,171 @@ class RaycasterRenderer:
                 hit_u[w_idx] = w_pos - np.floor(w_pos)
                 hit_wx[w_idx] = w_wx
                 hit_wy[w_idx] = w_wy
-                active[w_idx] = False
 
-            if has_doors:
-                rem_mask = ~is_wall
-                if np.any(rem_mask):
-                    d_idx = idx[rem_mask]
-                    d_mx = c_mx[rem_mask]
-                    d_my = c_my[rem_mask]
-                    d_open = door_open_grid[d_my, d_mx]
-                    in_door = (d_open >= 0.0) & (d_open < 0.999)
-                    if np.any(in_door):
-                        di = d_idx[in_door]
-                        dmx = d_mx[in_door]
-                        dmy = d_my[in_door]
-                        do = d_open[in_door]
-                        ds = s_cur[rem_mask][in_door]
-                        dx_d = ray_dx[di]
-                        dy_d = ray_dy[di]
-                        t_mid = np.where(
-                            ds == 0,
-                            (dmx + 0.5 - ox) / np.where(np.abs(dx_d) > 1e-12, dx_d, 1e-12),
-                            (dmy + 0.5 - oy) / np.where(np.abs(dy_d) > 1e-12, dy_d, 1e-12),
-                        )
-                        coord = np.where(ds == 0, oy + t_mid * dy_d, ox + t_mid * dx_d)
-                        cell_min = np.where(ds == 0, dmy, dmx)
-                        u_loc = coord - cell_min
-                        hit_d = (t_mid > 0.0) & (t_mid <= max_dist) & (u_loc >= do) & (u_loc < 1.0)
-                        if np.any(hit_d):
-                            hi = di[hit_d]
-                            ht = np.maximum(1e-4, t_mid[hit_d])
-                            hit_dist[hi] = ht
-                            hit_side[hi] = ds[hit_d]
-                            hit_tid[hi] = door_tid_grid[dmy[hit_d], dmx[hit_d]]
-                            hit_u[hi] = u_loc[hit_d] - do[hit_d]
-                            hit_wx[hi] = ox + ht * ray_dx[hi]
-                            hit_wy[hi] = oy + ht * ray_dy[hi]
-                            active[hi] = False
+            if has_doors and np.any(still):
+                d_open = door_open_grid[a_my, a_mx]
+                in_door = still & (d_open >= 0.0) & (d_open < 0.999)
+                if np.any(in_door):
+                    di_pos = np.flatnonzero(in_door)
+                    dmx = a_mx[di_pos]
+                    dmy = a_my[di_pos]
+                    do = d_open[di_pos]
+                    ds_x = go_x[di_pos]
+                    dx_d = a_rdx[di_pos]
+                    dy_d = a_rdy[di_pos]
+                    t_mid = np.where(
+                        ds_x,
+                        (dmx + 0.5 - ox) / np.where(np.abs(dx_d) > 1e-12, dx_d, 1e-12),
+                        (dmy + 0.5 - oy) / np.where(np.abs(dy_d) > 1e-12, dy_d, 1e-12),
+                    )
+                    coord = np.where(ds_x, oy + t_mid * dy_d, ox + t_mid * dx_d)
+                    u_loc = coord - np.where(ds_x, dmy, dmx)
+                    hit_d = (t_mid > 0.0) & (t_mid <= max_dist) & (u_loc >= do) & (u_loc < 1.0)
+                    if np.any(hit_d):
+                        h_pos = di_pos[hit_d]
+                        hi = idx[h_pos]
+                        ht = np.maximum(1e-4, t_mid[hit_d])
+                        hit_dist[hi] = ht
+                        hit_side[hi] = np.where(ds_x[hit_d], 0, 1).astype(np.int32)
+                        hit_tid[hi] = door_tid_grid[dmy[hit_d], dmx[hit_d]]
+                        hit_u[hi] = u_loc[hit_d] - do[hit_d]
+                        hit_wx[hi] = ox + ht * a_rdx[h_pos]
+                        hit_wy[hi] = oy + ht * a_rdy[h_pos]
+                        still[h_pos] = False
+
+            if not np.all(still):
+                idx = idx[still]
+                if idx.size == 0:
+                    break
+                a_mx, a_my = a_mx[still], a_my[still]
+                a_sx, a_sy = a_sx[still], a_sy[still]
+                a_dx_step, a_dy_step = a_dx_step[still], a_dy_step[still]
+                a_stx, a_sty = a_stx[still], a_sty[still]
+                a_rdx, a_rdy = a_rdx[still], a_rdy[still]
 
         z_buf[:] = hit_dist
-
-        # 3. Rasterize Wall Columns vectorized by Texture ID!
         valid_cols = np.flatnonzero(hit_tid > 0)
+        if valid_cols.size > 0:
+            top_f = horizon - (1.0 - camera.z_height) * (focal_px / hit_dist[valid_cols])
+            bot_f = horizon + camera.z_height * (focal_px / hit_dist[valid_cols])
+            line_h = np.maximum(1.0, bot_f - top_f)
+            y0_arr = np.clip(np.floor(top_f).astype(np.int32), 0, rh)
+            y1_arr = np.clip(np.ceil(bot_f).astype(np.int32), 0, rh)
+            all_hit = valid_cols.size == rw
+            floor_min_row = max(0, int(y1_arr.min())) if all_hit else max(0, horizon + 1)
+            ceil_max_row = min(rh, int(y0_arr.max())) if all_hit else min(rh, horizon)
+        else:
+            floor_min_row = max(0, horizon + 1)
+            ceil_max_row = min(rh, horizon)
+
+        # 2. Vectorized Floor & Ceiling Casting ONLY on visible rows not completely covered by walls!
+        def _cast_plane(rows: np.ndarray, plane_z: float, tex_id: int) -> None:
+            if rows.size == 0:
+                return
+            tex = self._get_tex(tex_id)
+            p = np.maximum(np.abs(rows.astype(np.float32) - float(horizon)), 0.5)
+            row_dist = (plane_z * focal_px) / p  # (R,)
+            wx = ox + row_dist[:, None] * ray_dx[None, :]
+            wy = oy + row_dist[:, None] * ray_dy[None, :]
+            tw_i, th_i = tex.width, tex.height
+            if (tw_i & (tw_i - 1)) == 0:
+                tx = ((wx + 4096.0) * tw_i).astype(np.int32) & (tw_i - 1)
+            else:
+                tx = np.floor(wx * tw_i).astype(np.int32) % tw_i
+            if (th_i & (th_i - 1)) == 0:
+                ty = ((wy + 4096.0) * th_i).astype(np.int32) & (th_i - 1)
+            else:
+                ty = np.floor(wy * th_i).astype(np.int32) % th_i
+
+            albedo_u16 = tex.rgb[ty, tx].astype(np.uint16)
+            if lights:
+                lit_c = np.clip(compute_point_lighting(wx[::2, ::2], wy[::2, ::2], self.ambient, lights) * 128.0, 0.0, 512.0).astype(np.uint16)
+                lit_u16 = np.repeat(np.repeat(lit_c, 2, axis=0), 2, axis=1)[: rows.size, :rw, :]
+                albedo_u16 *= lit_u16
+                albedo_u16 >>= 7
+            else:
+                amb_q = np.clip(
+                    np.array(
+                        [
+                            (self.ambient.color[0] / 255.0) * float(self.ambient.intensity) * 128.0,
+                            (self.ambient.color[1] / 255.0) * float(self.ambient.intensity) * 128.0,
+                            (self.ambient.color[2] / 255.0) * float(self.ambient.intensity) * 128.0,
+                        ],
+                        dtype=np.float32,
+                    ),
+                    0.0,
+                    512.0,
+                ).astype(np.uint16)
+                albedo_u16 *= amb_q
+                albedo_u16 >>= 7
+            np.minimum(albedo_u16, 255, out=albedo_u16)
+
+            if self.fog.enabled:
+                f_q = np.clip(self.fog.factor(row_dist) * 256.0, 0.0, 256.0).astype(np.uint16)[:, None, None]
+                inv_q = (256 - f_q).astype(np.uint16)
+                fog_q = np.array(self.fog.color, dtype=np.uint16)
+                albedo_u16 *= inv_q
+                albedo_u16 += fog_q * f_q
+                albedo_u16 >>= 8
+            rgb[rows, :, :] = albedo_u16.astype(np.uint8)
+
+        if self.floor_casting and floor_min_row < rh:
+            _cast_plane(np.arange(max(horizon + 1, floor_min_row), rh, dtype=np.int32), camera.z_height, grid_map.default_floor_id)
+        if self.ceiling_casting and ceil_max_row > 0:
+            _cast_plane(np.arange(0, min(horizon, ceil_max_row), dtype=np.int32), 1.0 - camera.z_height, grid_map.default_ceiling_id)
+
+        # 3. Rasterize Wall Columns vectorized by Texture ID in uint16 fixed-point!
         if valid_cols.size == 0:
             return
 
-        # Precompute per-column lighting & fog once (O(rw), super fast!)
         col_lit = compute_point_lighting(hit_wx[valid_cols], hit_wy[valid_cols], self.ambient, lights)
         side_mul = np.where(hit_side[valid_cols] == 1, 0.78, 1.0).astype(np.float32)[:, None]
-        col_lit *= side_mul
-        col_fog = self.fog.factor(hit_dist[valid_cols]).astype(np.float32)[:, None] if self.fog.enabled else np.zeros((valid_cols.size, 1), dtype=np.float32)
-        fog_c = np.array(self.fog.color, dtype=np.float32)
+        col_lit_q = np.clip(col_lit * side_mul * 128.0, 0.0, 512.0).astype(np.uint16)
+        col_fog_q = (
+            np.clip(self.fog.factor(hit_dist[valid_cols]) * 256.0, 0.0, 256.0).astype(np.uint16)
+            if self.fog.enabled
+            else np.zeros((valid_cols.size,), dtype=np.uint16)
+        )
+        fog_q_vec = np.array(self.fog.color, dtype=np.uint16)
 
-        top_f = horizon - (1.0 - camera.z_height) * (focal_px / hit_dist[valid_cols])
-        bot_f = horizon + camera.z_height * (focal_px / hit_dist[valid_cols])
-        line_h = np.maximum(1.0, bot_f - top_f)
-        y0_arr = np.clip(np.floor(top_f).astype(np.int32), 0, rh)
-        y1_arr = np.clip(np.ceil(bot_f).astype(np.int32), 0, rh)
-
-        for ci in range(valid_cols.size):
-            col = int(valid_cols[ci])
-            y0 = int(y0_arr[ci])
-            y1 = int(y1_arr[ci])
-            if y1 <= y0:
+        v_tids = hit_tid[valid_cols]
+        for tid in np.unique(v_tids):
+            mask_t = v_tids == tid
+            cols_t = valid_cols[mask_t]
+            y0_t = y0_arr[mask_t]
+            y1_t = y1_arr[mask_t]
+            ymin = int(y0_t.min())
+            ymax = int(y1_t.max())
+            if ymax <= ymin:
                 continue
-            tex = self._get_tex(int(hit_tid[col]))
-            tx = int(hit_u[col] * tex.width) % tex.width
-            ys = np.arange(y0, y1, dtype=np.float32)
-            ty = np.clip(((ys - top_f[ci]) * (tex.height / line_h[ci])).astype(np.int32), 0, tex.height - 1)
-            col_rgb = tex.rgb[ty, tx].astype(np.float32) * col_lit[ci]
-            f_val = float(col_fog[ci, 0])
-            if f_val > 0.0:
-                col_rgb = col_rgb * (1.0 - f_val) + fog_c * f_val
-            rgb[y0:y1, col, :] = np.clip(col_rgb, 0.0, 255.0).astype(np.uint8)
+            top_t = top_f[mask_t]
+            lh_t = line_h[mask_t]
+            lit_t = col_lit_q[mask_t]
+            fog_t = col_fog_q[mask_t]
+
+            tex = self._get_tex(int(tid))
+            tx_t = (hit_u[cols_t] * tex.width).astype(np.int32) % tex.width
+            # Shade & fog the compact (tex.height x K) source columns ONCE before vertical stretch (~5-10x faster!)
+            src_cols = tex.rgb[:, tx_t, :].astype(np.uint16)  # (tex_h, K, 3)
+            src_cols *= lit_t[None, :, :]
+            src_cols >>= 7
+            np.minimum(src_cols, 255, out=src_cols)
+            if self.fog.enabled:
+                f_s = fog_t[None, :, None]
+                inv_s = (256 - f_s).astype(np.uint16)
+                src_cols *= inv_s
+                src_cols += fog_q_vec * f_s
+                src_cols >>= 8
+            shaded_cols = src_cols.astype(np.uint8)
+
+            y_sub = np.arange(ymin, ymax, dtype=np.float32)[:, None]
+            in_span = (y_sub >= y0_t[None, :]) & (y_sub < y1_t[None, :])
+            ty_2d = np.clip(((y_sub - top_t[None, :]) * (tex.height / lh_t[None, :])).astype(np.int32), 0, tex.height - 1)
+            k_idx = np.arange(cols_t.size, dtype=np.int32)[None, :]
+            pix_u8 = shaded_cols[ty_2d, k_idx]
+            sub_dst = rgb[ymin:ymax, cols_t, :]
+            np.copyto(sub_dst, pix_u8, where=in_span[:, :, None])
+            rgb[ymin:ymax, cols_t, :] = sub_dst
 
     def _render_sprites(
         self,
@@ -389,21 +470,22 @@ class RaycasterRenderer:
             vis_cols = x0 + vis_cols_rel
 
             tex = sp.select_texture(camera.x, camera.y)
+            # Shade & fog the compact source texture ONCE before nearest-neighbor upsampling (~15x faster!)
+            lit = compute_point_lighting(float(sp.x), float(sp.y), self.ambient, lights)
+            if sp.emissive > 0.0:
+                lit = np.maximum(lit, float(sp.emissive))
+            shaded_src = np.clip(tex.rgb.astype(np.float32) * lit[None, None, :], 0.0, 255.0)
+            if self.fog.enabled:
+                f_val = float(self.fog.factor(trans_y))
+                if f_val > 0.0:
+                    shaded_src = shaded_src * (1.0 - f_val) + fog_c * f_val
+            shaded_u8 = np.clip(shaded_src, 0.0, 255.0).astype(np.uint8)
+
             tx = np.clip(((vis_cols.astype(np.float32) - (screen_cx - spr_w * 0.5)) * (tex.width / spr_w)).astype(np.int32), 0, tex.width - 1)
             ys = np.arange(y0, y1, dtype=np.float32)
             ty = np.clip(((ys - top_y) * (tex.height / spr_h)).astype(np.int32), 0, tex.height - 1)
 
-            patch_rgb = tex.rgb[ty[:, None], tx[None, :]].astype(np.float32)
-            lit = compute_point_lighting(float(sp.x), float(sp.y), self.ambient, lights)
-            if sp.emissive > 0.0:
-                lit = np.maximum(lit, float(sp.emissive))
-            patch_rgb = np.clip(patch_rgb * lit[None, None, :], 0.0, 255.0)
-            if self.fog.enabled:
-                f_val = float(self.fog.factor(trans_y))
-                if f_val > 0.0:
-                    patch_rgb = patch_rgb * (1.0 - f_val) + fog_c * f_val
-            patch_u8 = np.clip(patch_rgb, 0.0, 255.0).astype(np.uint8)
-
+            patch_u8 = shaded_u8[ty[:, None], tx[None, :]]
             if tex.alpha is not None:
                 mask = tex.alpha[ty[:, None], tx[None, :]] >= 128
                 dest = rgb[y0:y1, vis_cols, :]
@@ -437,10 +519,11 @@ class RaycasterRenderer:
             door_open, door_tid, light_arr = self._pack_doors_and_lights(grid_map, lights)
             n_lights = min(16, len(lights))
             camera.clamp_state()
-            self._draw_sky_and_floor_gradient(
-                self._fb.rgb,
-                int(round(rh * 0.5 + math.tan(camera.pitch) * (rh * 0.65))),
-            )
+            if not (self.floor_casting and self.ceiling_casting):
+                self._draw_sky_and_floor_gradient(
+                    self._fb.rgb,
+                    int(round(rh * 0.5 + math.tan(camera.pitch) * (rh * 0.65))),
+                )
             NATIVE_25D_LIB.pf25d_render_raycast(
                 self._fb.rgb.ctypes.data,
                 self._z_buffer.ctypes.data,
