@@ -225,40 +225,43 @@ class PseudoRoadRenderer:
             dx += seg.curve
 
             if sy2 >= max_y:
-                # Segment hidden behind a foreground hill crest!
+                # Road strip is below screen bottom or behind hill crest; still keep close-range props so foreground trees don't pop out!
+                if z1 > 0.0 and seg.props and sy1 >= sh:
+                    projected.append((n, idx, seg, sx1, sy1, sw1, sx2, sy2, sw2, sc1, max_y, False))
                 continue
 
-            projected.append((n, idx, seg, sx1, sy1, sw1, sx2, sy2, sw2, sc1, max_y))
+            projected.append((n, idx, seg, sx1, sy1, sw1, sx2, sy2, sw2, sc1, max_y, True))
             max_y = sy2
 
         # Pass 2: Draw visible road polygons & roadside props back-to-front!
         fog_c = self.fog.color
         props_drawn = 0
-        for n, idx, seg, sx1, sy1, sw1, sx2, sy2, sw2, sc1, clip_y in reversed(projected):
-            stripe = (idx // self.rumble_length) & 1
-            grass_c = (44, 148, 56) if stripe == 0 else (34, 124, 48)
-            rumble_c = (218, 48, 44) if stripe == 0 else (238, 238, 242)
-            road_c = (78, 82, 92) if stripe == 0 else (68, 72, 82)
-            lane_c = (242, 236, 186) if stripe == 0 else None
+        for n, idx, seg, sx1, sy1, sw1, sx2, sy2, sw2, sc1, clip_y, draw_road in reversed(projected):
+            if draw_road:
+                stripe = (idx // self.rumble_length) & 1
+                grass_c = (44, 148, 56) if stripe == 0 else (34, 124, 48)
+                rumble_c = (218, 48, 44) if stripe == 0 else (238, 238, 242)
+                road_c = (78, 82, 92) if stripe == 0 else (68, 72, 82)
+                lane_c = (242, 236, 186) if stripe == 0 else None
 
-            fog_f = float(self.fog.factor(float(n))) if self.fog.enabled else 0.0
-            grass_c = _blend_color(grass_c, fog_c, fog_f)
-            rumble_c = _blend_color(rumble_c, fog_c, fog_f)
-            road_c = _blend_color(road_c, fog_c, fog_f)
+                fog_f = float(self.fog.factor(float(n))) if self.fog.enabled else 0.0
+                grass_c = _blend_color(grass_c, fog_c, fog_f)
+                rumble_c = _blend_color(rumble_c, fog_c, fog_f)
+                road_c = _blend_color(road_c, fog_c, fog_f)
 
-            y_top = int(sy2)
-            y_bot = min(int(clip_y), int(sy1))
-            if y_bot > y_top:
-                pygame.draw.rect(screen, grass_c, (0, y_top, sw, y_bot - y_top))
-                self._draw_quad(screen, rumble_c, sx1, sy1, sw1 * 1.18, sx2, sy2, sw2 * 1.18)
-                self._draw_quad(screen, road_c, sx1, sy1, sw1, sx2, sy2, sw2)
-                if lane_c is not None and self.lanes > 1:
-                    lc = _blend_color(lane_c, fog_c, fog_f)
-                    l_w1 = max(1.0, sw1 * 0.025)
-                    l_w2 = max(1.0, sw2 * 0.025)
-                    for ln in range(1, self.lanes):
-                        frac = -1.0 + (2.0 * ln / self.lanes)
-                        self._draw_quad(screen, lc, sx1 + sw1 * frac, sy1, l_w1, sx2 + sw2 * frac, sy2, l_w2)
+                y_top = int(sy2)
+                y_bot = min(int(clip_y), int(sy1))
+                if y_bot > y_top:
+                    pygame.draw.rect(screen, grass_c, (0, y_top, sw, y_bot - y_top))
+                    self._draw_quad(screen, rumble_c, sx1, sy1, sw1 * 1.18, sx2, sy2, sw2 * 1.18)
+                    self._draw_quad(screen, road_c, sx1, sy1, sw1, sx2, sy2, sw2)
+                    if lane_c is not None and self.lanes > 1:
+                        lc = _blend_color(lane_c, fog_c, fog_f)
+                        l_w1 = max(1.0, sw1 * 0.025)
+                        l_w2 = max(1.0, sw2 * 0.025)
+                        for ln in range(1, self.lanes):
+                            frac = -1.0 + (2.0 * ln / self.lanes)
+                            self._draw_quad(screen, lc, sx1 + sw1 * frac, sy1, l_w1, sx2 + sw2 * frac, sy2, l_w2)
 
             # Render roadside billboard props clipped cleanly above hill crests (`clip_y`)
             if seg.props:
@@ -269,6 +272,8 @@ class PseudoRoadRenderer:
                         continue
                     px = int(sx1 + sw1 * float(prop.offset_x) - dest_w * 0.5)
                     py = int(sy1 - dest_h)
+                    if py >= sh:
+                        continue
                     clip_h = min(dest_h, int(clip_y) - py)
                     if clip_h <= 1:
                         continue
@@ -280,4 +285,4 @@ class PseudoRoadRenderer:
                         screen.blit(scaled, (px, py))
                     props_drawn += 1
 
-        return {"segments_drawn": len(projected), "props_drawn": props_drawn}
+        return {"segments_drawn": sum(1 for item in projected if item[11]), "props_drawn": props_drawn}

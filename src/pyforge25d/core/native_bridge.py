@@ -38,7 +38,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.pf25d_render_raycast.argtypes = [
         c_vp, c_vp,                      # fb_rgb, z_buf
         c_i, c_i,                        # rw, rh
-        c_vp, c_vp, c_vp,                # grid, door_open, door_tid
+        c_vp, c_vp, c_vp, c_vp, c_vp,    # grid, door_open, door_tid, floor_grid, ceil_grid
         c_i, c_i,                        # gw, gh
         c_i, c_i, c_i, c_i,              # floor_tid, ceil_tid, do_floor, do_ceil
         c_f, c_f, c_f, c_f, c_f, c_f,    # cam_x, cam_y, cam_angle, cam_pitch, cam_z, cam_fov

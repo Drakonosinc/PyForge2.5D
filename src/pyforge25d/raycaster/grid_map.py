@@ -137,6 +137,29 @@ class GridMap:
         if start_val > 0:
             return RayHit(mx, my, 0.001, 0, 0.0, start_val, is_door=False)
 
+        # If ray originates inside a door cell, check its recessed midpoint plane before stepping out!
+        start_door = self.doors.get((mx, my))
+        if start_door is not None and start_door.open_amount < 0.999:
+            best_hit: RayHit | None = None
+            if abs(rdx) > 1e-12:
+                tx = (mx + 0.5 - ox) / rdx
+                if 1e-5 < tx <= max_dist:
+                    ym = oy + tx * rdy
+                    if my <= ym < my + 1.0:
+                        u = ym - my
+                        if u >= start_door.open_amount:
+                            best_hit = RayHit(mx, my, max(1e-4, tx), 0, u - start_door.open_amount, start_door.texture_id, is_door=True)
+            if abs(rdy) > 1e-12:
+                ty = (my + 0.5 - oy) / rdy
+                if 1e-5 < ty <= max_dist and (best_hit is None or ty < best_hit.distance):
+                    xm = ox + ty * rdx
+                    if mx <= xm < mx + 1.0:
+                        u = xm - mx
+                        if u >= start_door.open_amount:
+                            best_hit = RayHit(mx, my, max(1e-4, ty), 1, u - start_door.open_amount, start_door.texture_id, is_door=True)
+            if best_hit is not None:
+                return best_hit
+
         delta_x = 1e30 if abs(rdx) < 1e-12 else abs(1.0 / rdx)
         delta_y = 1e30 if abs(rdy) < 1e-12 else abs(1.0 / rdy)
 

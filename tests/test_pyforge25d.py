@@ -503,6 +503,88 @@ class TestPyForge25D(unittest.TestCase):
             diff_m7 = float(np.abs(pygame.surfarray.array3d(s_np).astype(np.float32) - pygame.surfarray.array3d(s_c99).astype(np.float32)).mean())
             self.assertLessEqual(diff_m7, 6.0, f"Mode-7 C99 vs NumPy mean diff too high: {diff_m7:.2f}")
 
+    def test_07_final_review_important_fixes(self) -> None:
+        import pyforge25d as pf
+
+        # Fix 1: Horizon row (y == horizon) must never retain stale previous-frame pixels on open/unwalled maps!
+        open_map = pf.GridMap([[0] * 6 for _ in range(6)], default_floor_id=1, default_ceiling_id=2)
+        tex = {1: pf.ProceduralTextures.tile_floor(32), 2: pf.ProceduralTextures.stone(32)}
+        cam = pf.RayCamera(x=3.0, y=3.0, angle=0.0, pitch=0.0, z_height=0.5, fov=66.0)
+        fog = pf.Fog25D(enabled=True, color=(14, 24, 42), near=1.0, far=6.0)
+        for use_nat in ([False, True] if pf.HAS_NATIVE_25D else [False]):
+            rend = pf.RaycasterRenderer(tex, render_scale=0.5, fog=fog, floor_casting=True, ceiling_casting=True, use_native=use_nat)
+            surf = pygame.Surface((320, 180))
+            rend._fb.resize(160, 90)
+            rend._fb.clear((255, 0, 255))  # bright magenta poison from previous frame!
+            rend.render(surf, cam, open_map)
+            horizon_row = rend._fb.rgb[45, :, :]
+            self.assertFalse(np.any((horizon_row[:, 0] == 255) & (horizon_row[:, 2] == 255)), f"Stale magenta pixel on horizon row (native={use_nat})")
+
+        # Fix 2: GridMap.floor_grid and ceiling_grid per-tile textures must actually render differently!
+        raw_room = [
+            [1, 1, 1, 1, 1],
+            [1, 0, 0, 0, 1],
+            [1, 0, 0, 0, 1],
+            [1, 0, 0, 0, 1],
+            [1, 1, 1, 1, 1],
+        ]
+        fgrid_a = [[3] * 5 for _ in range(5)]
+        fgrid_b = [[4] * 5 for _ in range(5)]
+        gm_a = pf.GridMap(raw_room, default_floor_id=3, default_ceiling_id=3, floor_grid=fgrid_a, ceiling_grid=fgrid_a)
+        gm_b = pf.GridMap(raw_room, default_floor_id=3, default_ceiling_id=3, floor_grid=fgrid_b, ceiling_grid=fgrid_b)
+        tex_fg = {
+            1: pf.Texture25D.solid(16, 16, (100, 100, 100)),
+            3: pf.Texture25D.solid(16, 16, (220, 40, 40)),
+            4: pf.Texture25D.solid(16, 16, (40, 40, 220)),
+        }
+        cam_r = pf.RayCamera(x=2.5, y=2.5, angle=0.0)
+        for use_nat in ([False, True] if pf.HAS_NATIVE_25D else [False]):
+            r = pf.RaycasterRenderer(tex_fg, render_scale=0.5, fog=pf.Fog25D(enabled=False), use_native=use_nat)
+            sa = pygame.Surface((240, 140))
+            sb = pygame.Surface((240, 140))
+            r.render(sa, cam_r, gm_a)
+            r.render(sb, cam_r, gm_b)
+            diff_fg = float(np.abs(pygame.surfarray.array3d(sa).astype(np.float32) - pygame.surfarray.array3d(sb).astype(np.float32)).mean())
+            self.assertGreater(diff_fg, 10.0, f"floor_grid/ceiling_grid ignored (native={use_nat})")
+            # Direct floor & ceiling pixel verification (red vs blue per-tile textures)
+            fl_a, fl_b = sa.get_at((120, 136)), sb.get_at((120, 136))
+            cl_a, cl_b = sa.get_at((120, 4)), sb.get_at((120, 4))
+            self.assertGreater(fl_a.r - fl_a.b, 80, f"Expected red floor in gm_a, got {fl_a} (native={use_nat})")
+            self.assertGreater(fl_b.b - fl_b.r, 80, f"Expected blue floor in gm_b, got {fl_b} (native={use_nat})")
+            self.assertGreater(cl_a.r - cl_a.b, 80, f"Expected red ceiling in gm_a, got {cl_a} (native={use_nat})")
+            self.assertGreater(cl_b.b - cl_b.r, 80, f"Expected blue ceiling in gm_b, got {cl_b} (native={use_nat})")
+
+        # Fix 3: C99 missing texture ID fallback must match NumPy _fallback_tex parity!
+        if pf.HAS_NATIVE_25D:
+            miss_map = pf.GridMap([[99, 99, 99], [99, 0, 99], [99, 99, 99]], default_floor_id=98, default_ceiling_id=97)
+            s_np = pygame.Surface((240, 140))
+            s_c99 = pygame.Surface((240, 140))
+            r_np = pf.RaycasterRenderer({}, render_scale=0.5, fog=pf.Fog25D(enabled=False), use_native=False)
+            r_c99 = pf.RaycasterRenderer({}, render_scale=0.5, fog=pf.Fog25D(enabled=False), use_native=True)
+            r_c99._fb.resize(120, 70)
+            r_c99._fb.clear((255, 0, 255))
+            r_np.render(s_np, pf.RayCamera(1.5, 1.5, 0.2), miss_map)
+            r_c99.render(s_c99, pf.RayCamera(1.5, 1.5, 0.2), miss_map)
+            diff_miss = float(np.abs(pygame.surfarray.array3d(s_np).astype(np.float32) - pygame.surfarray.array3d(s_c99).astype(np.float32)).mean())
+            self.assertLessEqual(diff_miss, 3.0, f"C99 missing-texture fallback diverges from NumPy: {diff_miss:.2f}")
+
+        # Fix 4: Ray starting inside a door cell looking toward door midpoint must hit the door panel!
+        dmap = pf.GridMap([[1, 1, 1, 1, 1], [1, 0, 0, 0, 1], [1, 1, 1, 1, 1]])
+        dmap.add_door(2, 1, texture_id=2, open_amount=0.0)
+        hit_d = dmap.raycast_2d(2.2, 1.5, 1.0, 0.0)
+        self.assertIsNotNone(hit_d)
+        self.assertTrue(hit_d.is_door)
+        self.assertAlmostEqual(hit_d.distance, 0.3, places=3)
+
+        # Fix 5: OutRun close-range RoadProp must stay visible even after its segment bottom drops past screen bottom!
+        tree_t = pf.ProceduralTextures.tree_sprite(32)
+        trk = pf.RoadTrack(segment_length=200.0).add_straight(30)
+        trk.segments[4].props.append(pf.RoadProp(offset_x=1.25, texture=tree_t, scale=1.0))
+        rr = pf.PseudoRoadRenderer(draw_distance=25, fog=pf.Fog25D(enabled=False))
+        surf_road = pygame.Surface((320, 180))
+        st_close = rr.render(surf_road, trk, camera_z=200.0)
+        self.assertGreaterEqual(st_close["props_drawn"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

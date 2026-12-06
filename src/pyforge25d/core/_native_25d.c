@@ -52,6 +52,12 @@ static inline void pf_eval_lights(
     *out_b = lb;
 }
 
+static inline int pf_resolve_tid(int tid, int n_tids, const int32_t *tex_offsets) {
+    if (tid > 0 && tid < n_tids && tex_offsets[tid] >= 0) return tid;
+    if (n_tids > 0 && tex_offsets[0] >= 0) return 0;  /* fallback texture slot */
+    return -1;
+}
+
 PF25D_API void pf25d_render_raycast(
     uint8_t *fb_rgb,
     float *z_buf,
@@ -59,6 +65,8 @@ PF25D_API void pf25d_render_raycast(
     const int32_t *grid,
     const float *door_open,
     const int32_t *door_tid,
+    const int32_t *floor_grid,
+    const int32_t *ceil_grid,
     int gw, int gh,
     int floor_tid, int ceil_tid,
     int do_floor, int do_ceil,
@@ -132,6 +140,46 @@ PF25D_API void pf25d_render_raycast(
             hit_dist = 0.05f;
             hit_tid = grid[start_my * gw + start_mx];
         } else {
+            int hit_start_door = 0;
+            if (start_mx >= 0 && start_mx < gw && start_my >= 0 && start_my < gh) {
+                float s_dopen = door_open[start_my * gw + start_mx];
+                if (s_dopen >= 0.0f && s_dopen < 0.999f) {
+                    float best_t = 1e30f;
+                    if (fabsf(rdx) > 1e-12f) {
+                        float tx_s = ((float)start_mx + 0.5f - cam_x) / rdx;
+                        if (tx_s > 1e-5f && tx_s <= max_dist) {
+                            float ym = cam_y + tx_s * rdy;
+                            float u = ym - (float)start_my;
+                            if (u >= s_dopen && u < 1.0f) {
+                                best_t = tx_s;
+                                hit_side = 0;
+                                hit_u = u - s_dopen;
+                                hit_start_door = 1;
+                            }
+                        }
+                    }
+                    if (fabsf(rdy) > 1e-12f) {
+                        float ty_s = ((float)start_my + 0.5f - cam_y) / rdy;
+                        if (ty_s > 1e-5f && ty_s <= max_dist && ty_s < best_t) {
+                            float xm = cam_x + ty_s * rdx;
+                            float u = xm - (float)start_mx;
+                            if (u >= s_dopen && u < 1.0f) {
+                                best_t = ty_s;
+                                hit_side = 1;
+                                hit_u = u - s_dopen;
+                                hit_start_door = 1;
+                            }
+                        }
+                    }
+                    if (hit_start_door) {
+                        hit_dist = (best_t > 1e-4f) ? best_t : 1e-4f;
+                        hit_tid = door_tid[start_my * gw + start_mx];
+                        hit_wx = cam_x + hit_dist * rdx;
+                        hit_wy = cam_y + hit_dist * rdy;
+                    }
+                }
+            }
+            if (!hit_start_door) {
             float adx = fabsf(rdx);
             float ady = fabsf(rdy);
             float delta_x = (adx < 1e-12f) ? 1e30f : (1.0f / adx);
@@ -204,10 +252,12 @@ PF25D_API void pf25d_render_raycast(
                     }
                 }
             }
+            }
         }
 
         z_buf[col] = hit_dist;
-        if (hit_tid <= 0 || hit_tid >= n_tids || tex_offsets[hit_tid] < 0) {
+        int w_slot = (hit_tid > 0) ? pf_resolve_tid(hit_tid, n_tids, tex_offsets) : -1;
+        if (w_slot < 0) {
             wall_y0[col] = horizon;
             wall_y1[col] = horizon;
             continue;
@@ -225,9 +275,9 @@ PF25D_API void pf25d_render_raycast(
         wall_y1[col] = y1;
         if (y1 <= y0) continue;
 
-        const uint8_t *wtex = atlas_rgb + tex_offsets[hit_tid];
-        int ww = tex_w[hit_tid];
-        int wh = tex_h[hit_tid];
+        const uint8_t *wtex = atlas_rgb + tex_offsets[w_slot];
+        int ww = tex_w[w_slot];
+        int wh = tex_h[w_slot];
         int tx = pf_pmod((int)(hit_u * (float)ww), ww);
 
         float lr, lg, lb;
@@ -276,10 +326,8 @@ PF25D_API void pf25d_render_raycast(
     float half_step_x = ray_left_x + 0.5f * ray_step_x;
     float half_step_y = ray_left_y + 0.5f * ray_step_y;
 
-    if (do_floor && floor_tid >= 0 && floor_tid < n_tids && tex_offsets[floor_tid] >= 0) {
-        const uint8_t *ftex = atlas_rgb + tex_offsets[floor_tid];
-        int fw = tex_w[floor_tid];
-        int fh = tex_h[floor_tid];
+    int def_f_slot = pf_resolve_tid(floor_tid, n_tids, tex_offsets);
+    if (do_floor && def_f_slot >= 0) {
         int y_start = (horizon + 1 > 0) ? (horizon + 1) : 0;
         #ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic, 8)
@@ -303,6 +351,18 @@ PF25D_API void pf25d_render_raycast(
             float lr = amb_r, lg = amb_g, lb = amb_b;
             for (int x = 0; x < rw; ++x) {
                 if (y >= wall_y1[x]) {
+                    int f_slot = def_f_slot;
+                    if (floor_grid != NULL) {
+                        int fcx = (int)floorf(wx);
+                        int fcy = (int)floorf(wy);
+                        if (fcx >= 0 && fcx < gw && fcy >= 0 && fcy < gh) {
+                            int gtid = floor_grid[fcy * gw + fcx];
+                            if (gtid > 0) f_slot = pf_resolve_tid(gtid, n_tids, tex_offsets);
+                        }
+                    }
+                    const uint8_t *ftex = atlas_rgb + tex_offsets[f_slot];
+                    int fw = tex_w[f_slot];
+                    int fh = tex_h[f_slot];
                     int tx = pf_pmod((int)floorf(wx * (float)fw), fw);
                     int ty = pf_pmod((int)floorf(wy * (float)fh), fh);
                     const uint8_t *src = ftex + (ty * fw + tx) * 3;
@@ -328,10 +388,8 @@ PF25D_API void pf25d_render_raycast(
         }
     }
 
-    if (do_ceil && ceil_tid >= 0 && ceil_tid < n_tids && tex_offsets[ceil_tid] >= 0) {
-        const uint8_t *ctex = atlas_rgb + tex_offsets[ceil_tid];
-        int cw = tex_w[ceil_tid];
-        int ch = tex_h[ceil_tid];
+    int def_c_slot = pf_resolve_tid(ceil_tid, n_tids, tex_offsets);
+    if (do_ceil && def_c_slot >= 0) {
         int y_end = (horizon < rh) ? horizon : rh;
         float ceil_z = 1.0f - cam_z;
         #ifdef _OPENMP
@@ -356,6 +414,18 @@ PF25D_API void pf25d_render_raycast(
             float lr = amb_r, lg = amb_g, lb = amb_b;
             for (int x = 0; x < rw; ++x) {
                 if (y < wall_y0[x]) {
+                    int c_slot = def_c_slot;
+                    if (ceil_grid != NULL) {
+                        int ccx = (int)floorf(wx);
+                        int ccy = (int)floorf(wy);
+                        if (ccx >= 0 && ccx < gw && ccy >= 0 && ccy < gh) {
+                            int gtid = ceil_grid[ccy * gw + ccx];
+                            if (gtid > 0) c_slot = pf_resolve_tid(gtid, n_tids, tex_offsets);
+                        }
+                    }
+                    const uint8_t *ctex = atlas_rgb + tex_offsets[c_slot];
+                    int cw = tex_w[c_slot];
+                    int ch = tex_h[c_slot];
                     int tx = pf_pmod((int)floorf(wx * (float)cw), cw);
                     int ty = pf_pmod((int)floorf(wy * (float)ch), ch);
                     const uint8_t *src = ctex + (ty * cw + tx) * 3;
