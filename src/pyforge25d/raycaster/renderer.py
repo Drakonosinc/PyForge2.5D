@@ -60,7 +60,7 @@ class RaycasterRenderer:
         return self.textures.get(int(tid), self._fallback_tex)
 
     def _prepare_native_textures(self) -> tuple:
-        items = sorted(((k, v) for k, v in self.textures.items() if k > 0), key=lambda kv: kv[0])
+        items = sorted(((int(k), v) for k, v in self.textures.items() if int(k) > 0), key=lambda kv: kv[0])
         key = tuple((k, id(v.rgb)) for k, v in items)
         if self._tex_atlas_cache_key == key and self._tex_atlas_data is not None:
             return self._tex_atlas_data
@@ -233,7 +233,7 @@ class RaycasterRenderer:
         gw, gh = grid_map.width, grid_map.height
         grid = grid_map.grid
         max_dist = max(24.0, float(self.fog.far) + 4.0) if self.fog.enabled else 48.0
-        max_steps = int(max_dist * 2.5) + 12
+        max_steps = int(math.ceil(max_dist * (1.0 + plane_len) * 2.0)) + 16
 
         # Compact shrinking active-ray arrays (eliminates repeated np.flatnonzero & np.where allocations!)
         a_mx = mx
@@ -492,26 +492,23 @@ class RaycasterRenderer:
         dir_y = math.sin(camera.angle)
         inv_plane = 1.0 / max(1e-5, plane_len)
 
-        # Sort back-to-front by squared distance
-        ordered: list[tuple[float, BillboardSprite]] = []
+        # Project to camera space & sort back-to-front by perpendicular depth trans_y
+        ordered: list[tuple[float, float, BillboardSprite]] = []
         for sp in sprites:
             if not sp.visible:
                 continue
-            dx = sp.x - camera.x
-            dy = sp.y - camera.y
-            ordered.append((dx * dx + dy * dy, sp))
+            sx = sp.x - camera.x
+            sy = sp.y - camera.y
+            trans_y = sx * dir_x + sy * dir_y
+            if trans_y <= 0.12:
+                continue
+            trans_x = (-sx * dir_y + sy * dir_x) * inv_plane
+            ordered.append((trans_y, trans_x, sp))
         ordered.sort(key=lambda it: it[0], reverse=True)
 
         drawn = 0
         fog_c = np.array(self.fog.color, dtype=np.float32)
-        for _, sp in ordered:
-            sx = sp.x - camera.x
-            sy = sp.y - camera.y
-            # Camera space projection: depth along forward (dir_x, dir_y), lateral along right (-dir_y, dir_x)
-            trans_y = sx * dir_x + sy * dir_y
-            trans_x = (-sx * dir_y + sy * dir_x) * inv_plane
-            if trans_y <= 0.12:
-                continue
+        for trans_y, trans_x, sp in ordered:
 
             screen_cx = (rw * 0.5) * (1.0 + trans_x / trans_y)
             spr_h = abs((focal_px / trans_y) * float(sp.scale_h))

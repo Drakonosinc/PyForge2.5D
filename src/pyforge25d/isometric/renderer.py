@@ -31,6 +31,8 @@ class IsoRenderer:
         self.ambient: AmbientLight25D = ambient if ambient is not None else AmbientLight25D()
         self.max_cache_entries: int = max(32, int(max_cache_entries))
         self._face_cache: OrderedDict[tuple, pygame.Surface] = OrderedDict()
+        self._shadow_cache: OrderedDict[tuple[int, int], pygame.Surface] = OrderedDict()
+        self._entity_cache: OrderedDict[tuple[int, int, int], pygame.Surface] = OrderedDict()
 
     @staticmethod
     def _build_block_surface(tile: IsoTile, tw: int, th: int, eh: int) -> pygame.Surface:
@@ -114,6 +116,32 @@ class IsoRenderer:
         while len(self._face_cache) > self.max_cache_entries:
             self._face_cache.popitem(last=False)
         return surf
+
+    def _get_shadow_surface(self, sh_w: int, sh_h: int) -> pygame.Surface:
+        key = (sh_w, sh_h)
+        cached = self._shadow_cache.get(key)
+        if cached is not None:
+            self._shadow_cache.move_to_end(key)
+            return cached
+        sh_s = pygame.Surface((sh_w, sh_h), pygame.SRCALPHA)
+        pygame.draw.ellipse(sh_s, (8, 12, 20, 110), (0, 0, sh_w, sh_h))
+        self._shadow_cache[key] = sh_s
+        while len(self._shadow_cache) > self.max_cache_entries:
+            self._shadow_cache.popitem(last=False)
+        return sh_s
+
+    def _get_entity_surface(self, texture: Texture25D, dw: int, dh: int) -> pygame.Surface:
+        key = (id(texture.rgb), dw, dh)
+        cached = self._entity_cache.get(key)
+        if cached is not None:
+            self._entity_cache.move_to_end(key)
+            return cached
+        src = texture.to_surface()
+        spr_s = pygame.transform.scale(src, (dw, dh))
+        self._entity_cache[key] = spr_s
+        while len(self._entity_cache) > self.max_cache_entries:
+            self._entity_cache.popitem(last=False)
+        return spr_s
 
     def _get_tinted_surface(self, base: pygame.Surface, mult_rgb: tuple[float, float, float]) -> pygame.Surface:
         mr = max(0, min(255, int(round(mult_rgb[0] * 255.0))))
@@ -214,13 +242,11 @@ class IsoRenderer:
                 if ent.cast_shadow:
                     sh_w = max(8, int(tw * 0.44 * ent.scale))
                     sh_h = max(4, int(th * 0.44 * ent.scale))
-                    sh_s = pygame.Surface((sh_w, sh_h), pygame.SRCALPHA)
-                    pygame.draw.ellipse(sh_s, (8, 12, 20, 110), (0, 0, sh_w, sh_h))
+                    sh_s = self._get_shadow_surface(sh_w, sh_h)
                     screen.blit(sh_s, (int(round(sx - sh_w * 0.5)), int(round(sy - sh_h * 0.5))))
-                src = ent.texture.to_surface()
                 dw = max(4, int(round(tw * 0.72 * ent.scale)))
-                dh = max(4, int(round(dw * (src.get_height() / max(1, src.get_width())))))
-                spr_s = pygame.transform.scale(src, (dw, dh))
+                dh = max(4, int(round(dw * (ent.texture.height / max(1, ent.texture.width)))))
+                spr_s = self._get_entity_surface(ent.texture, dw, dh)
                 spr_s = self._get_tinted_surface(spr_s, mult)
                 ax, ay = ent.anchor
                 screen.blit(spr_s, (int(round(sx - dw * ax)), int(round(sy - dh * ay))))

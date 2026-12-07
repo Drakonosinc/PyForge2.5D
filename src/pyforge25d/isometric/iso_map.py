@@ -68,9 +68,12 @@ class IsoMap:
         left_color: tuple[int, int, int] = (72, 118, 68),
         right_color: tuple[int, int, int] = (54, 92, 52),
     ) -> None:
-        """Stack `height` unit tiles `z = 0 .. height - 1` at column `(gx, gy)`."""
+        """Stack `height` unit tiles `z = 0 .. height - 1` at column `(gx, gy)`, removing any taller tiles."""
         igx, igy = int(gx), int(gy)
         h = max(0, int(height))
+        stale = [k for k in self.tiles if k[0] == igx and k[1] == igy and k[2] >= h]
+        for k in stale:
+            del self.tiles[k]
         for iz in range(h):
             is_top = iz == h - 1
             self.tiles[(igx, igy, iz)] = IsoTile(

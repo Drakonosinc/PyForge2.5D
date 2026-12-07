@@ -585,6 +585,104 @@ class TestPyForge25D(unittest.TestCase):
         st_close = rr.render(surf_road, trk, camera_z=200.0)
         self.assertGreaterEqual(st_close["props_drawn"], 1)
 
+    def test_08_deferred_minor_improvements(self) -> None:
+        import os
+        import pyforge25d as pf
+        from pyforge25d.core import native_bridge
+
+        # Minor 1: demo_25d_showcase.py must NOT dual-bind K_e to toggle doors and must reuse iso click textures
+        demo_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "demo_25d_showcase.py")
+        with open(demo_path, "r", encoding="utf-8") as fh:
+            demo_src = fh.read()
+        self.assertNotIn("(pygame.K_SPACE, pygame.K_e)", demo_src)
+        self.assertNotIn("top_texture=pf.ProceduralTextures.wood(32)", demo_src)
+
+        # Minor 2: StackRenderer ground grid must adapt spacing by powers of 2 at low zoom (no blank right half)
+        s_grid = pygame.Surface((960, 540))
+        s_cam = pf.StackCamera(x=0.0, y=0.0, zoom=0.25, rotation=0.0, tilt=0.6)
+        s_rend = pf.StackRenderer(ground_color=(10, 10, 10), grid_enabled=True, grid_spacing=32.0, grid_color=(220, 220, 220))
+        s_rend.render(s_grid, s_cam, [])
+        arr_grid = pygame.surfarray.array3d(s_grid)  # (W, H, 3)
+        right_quad = arr_grid[700:950, 340:530, 0]
+        self.assertTrue(np.any(right_quad > 150), "Ground grid truncated before covering right/bottom viewport at zoom=0.25")
+
+        # Minor 3a: Raycaster billboard sorting must use perpendicular depth trans_y, not Euclidean distance
+        # Camera at (1, 1), angle=0, fov=110 (plane_len=1.428):
+        # Sprite A (RED): dx=2.0, dy=2.2 -> trans_y=2.00 (CLOSER!), dist^2=8.84 (FARTHER Euclidean!)
+        # Sprite B (BLUE): dx=2.25, dy=1.6 -> trans_y=2.25 (FARTHER!), dist^2=7.62 (CLOSER Euclidean!)
+        rmap = pf.GridMap(
+            [[1 if (r in (0, 7) or c in (0, 7)) else 0 for c in range(8)] for r in range(8)],
+            default_floor_id=1,
+            default_ceiling_id=1,
+        )
+        t_wall = pf.Texture25D.solid(16, 16, (30, 30, 30))
+        t_red = pf.Texture25D.solid(16, 16, (230, 20, 20, 255))
+        t_blue = pf.Texture25D.solid(16, 16, (20, 20, 230, 255))
+        sp_a = pf.BillboardSprite(3.0, 3.2, t_red, scale_w=1.8, scale_h=1.2, emissive=1.0)
+        sp_b = pf.BillboardSprite(3.25, 2.6, t_blue, scale_w=1.8, scale_h=1.2, emissive=1.0)
+        cam_sp = pf.RayCamera(x=1.0, y=1.0, angle=0.0, fov=110.0)
+        r_sp = pf.RaycasterRenderer({1: t_wall}, render_scale=1.0, fog=pf.Fog25D(enabled=False), use_native=False)
+        s_sp = pygame.Surface((320, 180))
+        r_sp.render(s_sp, cam_sp, rmap, sprites=[sp_a, sp_b])
+        overlap_px = s_sp.get_at((260, 90))
+        self.assertGreater(overlap_px.r, overlap_px.b + 100, f"Closer trans_y RED billboard occluded by farther BLUE: {overlap_px}")
+
+        # Minor 3b: Wide-FOV (140 deg) rays must not terminate early before reaching walls within max_dist!
+        wide_raw = [[0] * 26 for _ in range(82)]
+        for r in range(82):
+            wide_raw[r][0] = 1
+            wide_raw[r][24] = 1
+            wide_raw[r][25] = 1
+        for c in range(26):
+            wide_raw[0][c] = 1
+            wide_raw[80][c] = 1
+            wide_raw[81][c] = 1
+        wide_map = pf.GridMap(wide_raw, default_floor_id=1, default_ceiling_id=1)
+        cam_wide = pf.RayCamera(x=2.5, y=10.5, angle=0.0, fov=140.0)
+        fog_wide = pf.Fog25D(enabled=True, near=1.0, far=22.0)  # max_dist = 26.0; wall at x=24 is t=21.5 (<26) but ~81 DDA steps!
+        for use_nat in ([False, True] if pf.HAS_NATIVE_25D else [False]):
+            r_wide = pf.RaycasterRenderer({1: t_wall}, render_scale=0.5, fog=fog_wide, use_native=use_nat)
+            s_wide = pygame.Surface((240, 120))
+            r_wide.render(s_wide, cam_wide, wide_map)
+            self.assertLess(float(r_wide._z_buffer[-1]), 25.0, f"Wide-FOV 140 deg edge ray truncated early (native={use_nat}, z={r_wide._z_buffer[-1]})")
+
+        # Minor 4: IsoMap.set_column must clear upper tiles when shrinking, and IsoRenderer caches shadow/entity surfaces
+        imap = pf.IsoMap()
+        imap.set_column(2, 2, height=4)
+        imap.set_column(2, 2, height=1)
+        self.assertFalse(imap.has_tile(2, 2, 1))
+        self.assertFalse(imap.has_tile(2, 2, 3))
+        self.assertEqual(imap.get_highest_tile(2, 2).z, 0)
+        imap.set_column(2, 2, height=0)
+        self.assertIsNone(imap.get_highest_tile(2, 2))
+
+        imap.set_column(1, 1, height=1)
+        iso_cam = pf.IsoCamera(x=1.0, y=1.0, zoom=1.0)
+        iso_rend = pf.IsoRenderer()
+        iso_ent = pf.IsoEntity(1.5, 1.5, 1.0, pf.ProceduralTextures.orb_sprite(32), cast_shadow=True)
+        iso_s = pygame.Surface((320, 200))
+        iso_rend.render(iso_s, iso_cam, imap, entities=[iso_ent])
+        self.assertTrue(hasattr(iso_rend, "_shadow_cache") and len(iso_rend._shadow_cache) >= 1)
+        self.assertTrue(hasattr(iso_rend, "_entity_cache") and len(iso_rend._entity_cache) >= 1)
+
+        # Minor 5: PixelBuffer drops unused _surface and Texture25D validates explicit alpha shape
+        pb = pf.PixelBuffer(32, 32)
+        self.assertFalse(hasattr(pb, "_surface"))
+        pb.resize(64, 48)
+        self.assertFalse(hasattr(pb, "_surface"))
+        with self.assertRaises(ValueError):
+            pf.Texture25D(np.zeros((16, 16, 3), dtype=np.uint8), alpha=np.zeros((8, 8), dtype=np.uint8))
+
+        # Minor 6: build_native_25d(force=True) works even when DLL is already loaded, and negative texture keys don't crash
+        if pf.HAS_NATIVE_25D:
+            rebuilt = pf.build_native_25d(force=True)
+            self.assertTrue(rebuilt, f"build_native_25d(force=True) failed: {native_bridge.NATIVE_BUILD_ERROR}")
+            self.assertIsNone(native_bridge.NATIVE_BUILD_ERROR)
+            r_neg = pf.RaycasterRenderer({-5: t_wall, 1: t_wall}, render_scale=0.5, use_native=True)
+            s_neg = pygame.Surface((160, 100))
+            st_neg = r_neg.render(s_neg, pf.RayCamera(1.5, 1.5, 0.0), rmap)
+            self.assertTrue(st_neg["native"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

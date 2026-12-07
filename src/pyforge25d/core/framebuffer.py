@@ -14,7 +14,6 @@ class PixelBuffer:
         self.width: int = max(1, int(width))
         self.height: int = max(1, int(height))
         self.rgb: np.ndarray = np.zeros((self.height, self.width, 3), dtype=np.uint8)
-        self._surface: pygame.Surface = pygame.Surface((self.width, self.height))
 
     def resize(self, width: int, height: int) -> None:
         w, h = max(1, int(width)), max(1, int(height))
@@ -22,7 +21,6 @@ class PixelBuffer:
             self.width = w
             self.height = h
             self.rgb = np.zeros((h, w, 3), dtype=np.uint8)
-            self._surface = pygame.Surface((w, h))
 
     def clear(self, color: tuple[int, int, int] = (0, 0, 0)) -> None:
         self.rgb[:, :, 0] = color[0]

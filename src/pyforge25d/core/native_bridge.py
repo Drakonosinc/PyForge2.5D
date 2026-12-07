@@ -28,6 +28,7 @@ NATIVE_BUILD_ERROR: str | None = None
 _ACTIVE_LIB_PATH: str = _LIB_PATH
 NATIVE_25D_LIB: ctypes.CDLL | None = None
 HAS_NATIVE_25D: bool = False
+_REBUILD_SEQ: int = 0
 
 
 def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
@@ -66,7 +67,29 @@ def _is_fresh(path: str) -> bool:
     )
 
 
-def _select_output_path() -> str:
+def _cleanup_stale_rebuilds(cache_dir: str) -> None:
+    if not os.path.isdir(cache_dir):
+        return
+    prefix = "_pyforge25d_native_r"
+    for fname in os.listdir(cache_dir):
+        if fname.startswith(prefix) and fname.endswith(_LIB_EXT):
+            fpath = os.path.join(cache_dir, fname)
+            if os.path.abspath(fpath) == os.path.abspath(_ACTIVE_LIB_PATH):
+                continue
+            try:
+                os.remove(fpath)
+            except OSError:
+                pass
+
+
+def _select_output_path(versioned: bool = False) -> str:
+    global _REBUILD_SEQ
+    if versioned:
+        cache_dir = os.path.dirname(_CACHE_LIB_PATH)
+        os.makedirs(cache_dir, exist_ok=True)
+        _cleanup_stale_rebuilds(cache_dir)
+        _REBUILD_SEQ += 1
+        return os.path.join(cache_dir, f"_pyforge25d_native_r{os.getpid()}_{_REBUILD_SEQ}{_LIB_EXT}")
     if os.access(_DIR, os.W_OK):
         return _LIB_PATH
     os.makedirs(os.path.dirname(_CACHE_LIB_PATH), exist_ok=True)
@@ -100,29 +123,36 @@ def build_native_25d(force: bool = False) -> bool:
         NATIVE_BUILD_ERROR = "No C99 compiler (gcc/clang) found; using vectorized NumPy fallback"
         return False
 
-    out_path = _select_output_path()
+    # Use a versioned output filename when force-rebuilding after a library is already loaded
+    # (avoids Windows DLL overwrite locks and POSIX dlopen cached-handle collisions).
+    use_versioned = bool(force and NATIVE_25D_LIB is not None)
+    out_paths = [_select_output_path(versioned=use_versioned)]
+    if not use_versioned:
+        out_paths.append(_select_output_path(versioned=True))
+
     base_flags = [compiler, "-O3", "-ffast-math", "-funroll-loops", "-std=c99", "-shared"]
     if sys.platform != "win32":
         base_flags.append("-fPIC")
 
-    # Try with OpenMP multi-threading first, falling back seamlessly to single-threaded C99
-    attempts = [
-        base_flags + ["-fopenmp", _C_SOURCE, "-o", out_path, "-lm"],
-        base_flags + [_C_SOURCE, "-o", out_path, "-lm"],
-    ]
     last_err = ""
-    for cmd in attempts:
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-            if res.returncode == 0:
-                NATIVE_25D_LIB = _configure_signatures(ctypes.CDLL(out_path))
-                _ACTIVE_LIB_PATH = out_path
-                HAS_NATIVE_25D = True
-                NATIVE_BUILD_ERROR = None
-                return True
-            last_err = res.stderr.strip() or f"Compiler exited with {res.returncode}"
-        except Exception as exc:
-            last_err = str(exc)
+    for out_path in out_paths:
+        # Try with OpenMP multi-threading first, falling back seamlessly to single-threaded C99
+        attempts = [
+            base_flags + ["-fopenmp", _C_SOURCE, "-o", out_path, "-lm"],
+            base_flags + [_C_SOURCE, "-o", out_path, "-lm"],
+        ]
+        for cmd in attempts:
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                if res.returncode == 0:
+                    NATIVE_25D_LIB = _configure_signatures(ctypes.CDLL(out_path))
+                    _ACTIVE_LIB_PATH = out_path
+                    HAS_NATIVE_25D = True
+                    NATIVE_BUILD_ERROR = None
+                    return True
+                last_err = res.stderr.strip() or f"Compiler exited with {res.returncode}"
+            except Exception as exc:
+                last_err = str(exc)
 
     NATIVE_BUILD_ERROR = last_err
     return False

@@ -112,7 +112,7 @@ PF25D_API void pf25d_render_raycast(
     float fog_span = (fog_far - fog_near > 1e-5f) ? (fog_far - fog_near) : 1e-5f;
     float inv_fog_span = 1.0f / fog_span;
     float max_dist = fog_enabled ? ((fog_far + 4.0f > 24.0f) ? (fog_far + 4.0f) : 24.0f) : 48.0f;
-    int max_steps = (int)(max_dist * 2.5f) + 12;
+    int max_steps = (int)ceilf(max_dist * (1.0f + plane_len) * 2.0f) + 16;
 
     /* 1. Walls & Sliding Doors FIRST (records wall_y0/wall_y1 to skip occluded floor/ceiling!) */
     int start_mx = (int)floorf(cam_x);

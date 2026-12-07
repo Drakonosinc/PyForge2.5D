@@ -19,7 +19,15 @@ class Texture25D:
             self.alpha: np.ndarray | None = np.ascontiguousarray(arr[:, :, 3], dtype=np.uint8)
         else:
             self.rgb = np.ascontiguousarray(arr, dtype=np.uint8)
-            self.alpha = np.ascontiguousarray(alpha, dtype=np.uint8) if alpha is not None else None
+            if alpha is not None:
+                alp = np.asarray(alpha, dtype=np.uint8)
+                if alp.shape != (arr.shape[0], arr.shape[1]):
+                    raise ValueError(
+                        f"Texture25D alpha shape {alp.shape} does not match RGB dimensions {(arr.shape[0], arr.shape[1])}"
+                    )
+                self.alpha = np.ascontiguousarray(alp, dtype=np.uint8)
+            else:
+                self.alpha = None
 
         self.height: int = int(self.rgb.shape[0])
         self.width: int = int(self.rgb.shape[1])

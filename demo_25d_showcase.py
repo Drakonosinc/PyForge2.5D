@@ -161,6 +161,8 @@ def main() -> None:
     p_car, stack_objs, stack_cam, stack_rend = build_stacking_scene()
     track, road_rend, m7_cam, m7_sprites, m7_rend = build_mode7_and_road_scene()
     iso_map, iso_ents, iso_cam, iso_rend = build_isometric_scene()
+    iso_click_wood = pf.ProceduralTextures.wood(32)
+    iso_click_stone = pf.ProceduralTextures.stone(32)
 
     mode = 1  # 1=Raycaster, 2=Stacking, 3=OutRun/Mode7, 4=Isometric
     sub_mode7 = False
@@ -192,14 +194,14 @@ def main() -> None:
                 elif ev.key == pygame.K_n:
                     ray_rend.use_native = not ray_rend.use_native
                     m7_rend.use_native = ray_rend.use_native
-                elif ev.key in (pygame.K_SPACE, pygame.K_e) and mode == 1:
+                elif ev.key == pygame.K_SPACE and mode == 1:
                     for pos in list(gmap.doors.keys()):
                         gmap.toggle_door(*pos)
             elif ev.type == pygame.MOUSEBUTTONDOWN and mode == 4:
                 hit = iso_cam.pick_tile(*ev.pos, iso_map, screen_size=screen.get_size())
                 if hit is not None:
                     if ev.button == 1:
-                        iso_map.set_tile(hit.gx, hit.gy, hit.z + 1, pf.IsoTile(hit.gx, hit.gy, hit.z + 1, top_texture=pf.ProceduralTextures.wood(32), side_left_texture=pf.ProceduralTextures.stone(32), side_right_texture=pf.ProceduralTextures.stone(32)))
+                        iso_map.set_tile(hit.gx, hit.gy, hit.z + 1, pf.IsoTile(hit.gx, hit.gy, hit.z + 1, top_texture=iso_click_wood, side_left_texture=iso_click_stone, side_right_texture=iso_click_stone))
                     elif ev.button == 3 and hit.z > 0:
                         iso_map.remove_tile(hit.gx, hit.gy, hit.z)
 

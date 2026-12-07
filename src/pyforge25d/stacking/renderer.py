@@ -57,11 +57,16 @@ class StackRenderer:
         min_y = min(c[1] for c in corners)
         max_y = max(c[1] for c in corners)
 
+        span_x = max_x - min_x
+        span_y = max_y - min_y
+        while max(span_x / sp, span_y / sp) > 40.0:
+            sp *= 2.0
+
         x0 = int(min_x // sp) * sp
         y0 = int(min_y // sp) * sp
         x = x0
         steps = 0
-        while x <= max_x + sp and steps < 48:
+        while x <= max_x + sp and steps < 64:
             p1 = camera.world_to_screen(x, min_y - sp, 0.0, (sw, sh))
             p2 = camera.world_to_screen(x, max_y + sp, 0.0, (sw, sh))
             pygame.draw.line(screen, self.grid_color, p1, p2, 1)
@@ -69,7 +74,7 @@ class StackRenderer:
             steps += 1
         y = y0
         steps = 0
-        while y <= max_y + sp and steps < 48:
+        while y <= max_y + sp and steps < 64:
             p1 = camera.world_to_screen(min_x - sp, y, 0.0, (sw, sh))
             p2 = camera.world_to_screen(max_x + sp, y, 0.0, (sw, sh))
             pygame.draw.line(screen, self.grid_color, p1, p2, 1)
