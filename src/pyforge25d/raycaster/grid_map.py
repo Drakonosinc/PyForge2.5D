@@ -2,7 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from typing import Sequence
+import warnings
 import numpy as np
+
+from ..core.lighting import validate_finite
 
 
 @dataclass
@@ -49,12 +53,25 @@ class GridMap:
         self.width: int = int(self.grid.shape[1])
         self.default_floor_id: int = int(default_floor_id)
         self.default_ceiling_id: int = int(default_ceiling_id)
-        self.floor_grid: np.ndarray | None = (
-            np.ascontiguousarray(np.asarray(floor_grid, dtype=np.int32)) if floor_grid is not None else None
-        )
-        self.ceiling_grid: np.ndarray | None = (
-            np.ascontiguousarray(np.asarray(ceiling_grid, dtype=np.int32)) if ceiling_grid is not None else None
-        )
+
+        self.floor_grid: np.ndarray | None = None
+        if floor_grid is not None:
+            fg = np.ascontiguousarray(np.asarray(floor_grid, dtype=np.int32))
+            if fg.ndim != 2 or fg.shape != (self.height, self.width):
+                raise ValueError(
+                    f"floor_grid shape {fg.shape} does not match grid shape {(self.height, self.width)}"
+                )
+            self.floor_grid = fg
+
+        self.ceiling_grid: np.ndarray | None = None
+        if ceiling_grid is not None:
+            cg = np.ascontiguousarray(np.asarray(ceiling_grid, dtype=np.int32))
+            if cg.ndim != 2 or cg.shape != (self.height, self.width):
+                raise ValueError(
+                    f"ceiling_grid shape {cg.shape} does not match grid shape {(self.height, self.width)}"
+                )
+            self.ceiling_grid = cg
+
         self.doors: dict[tuple[int, int], DoorState] = {}
 
     def in_bounds(self, cx: int, cy: int) -> bool:
@@ -77,15 +94,26 @@ class GridMap:
         open_amount: float = 0.0,
         speed: float = 1.5,
     ) -> DoorState:
-        if self.in_bounds(cx, cy):
-            self.grid[cy, cx] = 0
+        icx, icy = int(cx), int(cy)
+        if not self.in_bounds(icx, icy):
+            raise ValueError(
+                f"Door coordinates ({icx}, {icy}) out of bounds for {self.width}x{self.height} GridMap"
+            )
+        prev_val = int(self.grid[icy, icx])
+        if prev_val > 0:
+            warnings.warn(
+                f"add_door({icx}, {icy}) overwrote solid wall cell (id={prev_val}).",
+                UserWarning,
+                stacklevel=2,
+            )
+        self.grid[icy, icx] = 0
         door = DoorState(
             texture_id=int(texture_id),
             open_amount=max(0.0, min(1.0, float(open_amount))),
             opening=False,
             speed=float(speed),
         )
-        self.doors[(int(cx), int(cy))] = door
+        self.doors[(icx, icy)] = door
         return door
 
     def toggle_door(self, cx: int, cy: int) -> bool:
@@ -95,12 +123,34 @@ class GridMap:
         door.opening = not door.opening
         return True
 
-    def update_doors(self, dt: float) -> None:
+    @staticmethod
+    def _position_blocks_cell(cx: int, cy: int, pos: tuple[float, ...]) -> bool:
+        px = float(pos[0])
+        py = float(pos[1])
+        r = float(pos[2]) if len(pos) > 2 else 0.25
+        qx = max(float(cx), min(px, float(cx + 1)))
+        qy = max(float(cy), min(py, float(cy + 1)))
+        dx = px - qx
+        dy = py - qy
+        return (dx * dx + dy * dy) < (r * r)
+
+    def update_doors(
+        self,
+        dt: float,
+        blocked_positions: Sequence[tuple[float, ...]] = (),
+    ) -> None:
+        validate_finite("GridMap.update_doors", dt=dt)
         step_dt = max(0.0, float(dt))
-        for door in self.doors.values():
+        for (cx, cy), door in self.doors.items():
             if door.opening:
                 door.open_amount = min(1.0, door.open_amount + door.speed * step_dt)
             else:
+                if blocked_positions and any(
+                    self._position_blocks_cell(cx, cy, pos) for pos in blocked_positions
+                ):
+                    # Keep doorway passable while an occupant is inside its cell
+                    door.open_amount = max(door.open_amount, 0.75)
+                    continue
                 door.open_amount = max(0.0, door.open_amount - door.speed * step_dt)
 
     def is_solid(self, x: float, y: float) -> bool:
@@ -123,6 +173,7 @@ class GridMap:
         max_dist: float = 32.0,
     ) -> RayHit | None:
         """Exact 2D DDA raycast supporting walls, recessed sliding doors, axis-aligned rays, and in-wall safety."""
+        validate_finite("GridMap.raycast_2d", ox=ox, oy=oy, dx=dx, dy=dy, max_dist=max_dist)
         ray_len = math.hypot(dx, dy)
         if ray_len < 1e-12:
             return None
@@ -148,7 +199,15 @@ class GridMap:
                     if my <= ym < my + 1.0:
                         u = ym - my
                         if u >= start_door.open_amount:
-                            best_hit = RayHit(mx, my, max(1e-4, tx), 0, u - start_door.open_amount, start_door.texture_id, is_door=True)
+                            best_hit = RayHit(
+                                mx,
+                                my,
+                                max(1e-4, tx),
+                                0,
+                                u - start_door.open_amount,
+                                start_door.texture_id,
+                                is_door=True,
+                            )
             if abs(rdy) > 1e-12:
                 ty = (my + 0.5 - oy) / rdy
                 if 1e-5 < ty <= max_dist and (best_hit is None or ty < best_hit.distance):
@@ -156,7 +215,15 @@ class GridMap:
                     if mx <= xm < mx + 1.0:
                         u = xm - mx
                         if u >= start_door.open_amount:
-                            best_hit = RayHit(mx, my, max(1e-4, ty), 1, u - start_door.open_amount, start_door.texture_id, is_door=True)
+                            best_hit = RayHit(
+                                mx,
+                                my,
+                                max(1e-4, ty),
+                                1,
+                                u - start_door.open_amount,
+                                start_door.texture_id,
+                                is_door=True,
+                            )
             if best_hit is not None:
                 return best_hit
 
@@ -211,7 +278,15 @@ class GridMap:
                         if my <= y_mid < my + 1.0:
                             u = y_mid - my
                             if u >= door.open_amount:
-                                return RayHit(mx, my, max(1e-4, t_mid), 0, u - door.open_amount, door.texture_id, is_door=True)
+                                return RayHit(
+                                    mx,
+                                    my,
+                                    max(1e-4, t_mid),
+                                    0,
+                                    u - door.open_amount,
+                                    door.texture_id,
+                                    is_door=True,
+                                )
                 elif side == 1 and abs(rdy) > 1e-12:
                     t_mid = (my + 0.5 - oy) / rdy
                     if 0.0 < t_mid <= max_dist:
@@ -219,5 +294,13 @@ class GridMap:
                         if mx <= x_mid < mx + 1.0:
                             u = x_mid - mx
                             if u >= door.open_amount:
-                                return RayHit(mx, my, max(1e-4, t_mid), 1, u - door.open_amount, door.texture_id, is_door=True)
+                                return RayHit(
+                                    mx,
+                                    my,
+                                    max(1e-4, t_mid),
+                                    1,
+                                    u - door.open_amount,
+                                    door.texture_id,
+                                    is_door=True,
+                                )
         return None

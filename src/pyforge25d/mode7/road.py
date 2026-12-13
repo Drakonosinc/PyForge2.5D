@@ -5,7 +5,7 @@ import math
 from typing import Sequence
 import pygame
 
-from ..core.lighting import Fog25D
+from ..core.lighting import Fog25D, validate_finite
 from ..core.texture import Texture25D
 
 
@@ -29,7 +29,7 @@ class RoadSegment:
 
 
 class RoadTrack:
-    """Looping segmented road geometry with helpers to construct straightaways, curves, and hills."""
+    """Looping segmented road geometry with helpers to construct straightaways, curves, hills, and seamless closure."""
 
     def __init__(
         self,
@@ -43,6 +43,12 @@ class RoadTrack:
     @property
     def total_length(self) -> float:
         return len(self.segments) * self.segment_length
+
+    @property
+    def is_closed(self) -> bool:
+        if len(self.segments) < 2:
+            return True
+        return abs(self.segments[-1].elevation - self.segments[0].elevation) < 1e-3
 
     def add_straight(self, count: int, road_width: float = 2000.0) -> RoadTrack:
         for _ in range(max(0, int(count))):
@@ -65,6 +71,24 @@ class RoadTrack:
 
     def add_hill(self, count: int, height: float, road_width: float = 2000.0) -> RoadTrack:
         return self.add_curve(count, curve=0.0, hill=height, road_width=road_width)
+
+    def close(self, count: int = 30, road_width: float | None = None) -> RoadTrack:
+        """Smoothly ease elevation (and road width) back to segment 0 so the track loops seamlessly."""
+        if not self.segments:
+            return self
+        n = max(1, int(count))
+        start_y = self._last_y
+        end_y = float(self.segments[0].elevation)
+        start_w = float(self.segments[-1].road_width)
+        end_w = float(self.segments[0].road_width if road_width is None else road_width)
+        for i in range(n):
+            t = (i + 1) / n
+            ease = 0.5 - 0.5 * math.cos(t * math.pi)
+            y_cur = start_y + (end_y - start_y) * ease
+            w_cur = start_w + (end_w - start_w) * ease
+            self.segments.append(RoadSegment(curve=0.0, elevation=y_cur, road_width=w_cur))
+        self._last_y = end_y
+        return self
 
     def segment_at_z(self, z: float) -> RoadSegment | None:
         if not self.segments:
@@ -168,6 +192,13 @@ class PseudoRoadRenderer:
         player_x: float = 0.0,
         camera_y_offset: float = 0.0,
     ) -> dict[str, int]:
+        validate_finite(
+            "PseudoRoadRenderer.render",
+            camera_z=camera_z,
+            player_x=player_x,
+            camera_y_offset=camera_y_offset,
+            road_width=self.road_width,
+        )
         sw, sh = screen.get_size()
         half_w = sw * 0.5
         half_h = sh * 0.5
@@ -186,6 +217,7 @@ class PseudoRoadRenderer:
         next_seg = track.segments[(base_idx + 1) % n_segs]
         player_y = base_seg.elevation + (next_seg.elevation - base_seg.elevation) * base_pct
         cam_y = player_y + self.camera_height + float(camera_y_offset)
+        width_scale = max(0.05, float(self.road_width) / 2000.0)
 
         self._draw_sky(screen, int(half_h))
 
@@ -217,9 +249,11 @@ class PseudoRoadRenderer:
                 dx += seg.curve
                 continue
 
-            px_world = float(player_x) * seg.road_width
-            sx1, sy1, sw1, sc1 = _project(-px_world - x_acc, seg.elevation, max(1.0, z1), seg.road_width)
-            sx2, sy2, sw2, _ = _project(-px_world - x_acc - dx, seg_next.elevation, z2, seg_next.road_width)
+            eff_rw = seg.road_width * width_scale
+            eff_rw_next = seg_next.road_width * width_scale
+            px_world = float(player_x) * eff_rw
+            sx1, sy1, sw1, sc1 = _project(-px_world - x_acc, seg.elevation, max(1.0, z1), eff_rw)
+            sx2, sy2, sw2, _ = _project(-px_world - x_acc - dx, seg_next.elevation, z2, eff_rw_next)
 
             x_acc += dx
             dx += seg.curve
@@ -236,6 +270,8 @@ class PseudoRoadRenderer:
         # Pass 2: Draw visible road polygons & roadside props back-to-front!
         fog_c = self.fog.color
         props_drawn = 0
+        max_prop_w = sw * 6.5
+        fade_start_w = sw * 1.5
         for n, idx, seg, sx1, sy1, sw1, sx2, sy2, sw2, sc1, clip_y, draw_road in reversed(projected):
             if draw_road:
                 stripe = (idx // self.rumble_length) & 1
@@ -263,26 +299,59 @@ class PseudoRoadRenderer:
                             frac = -1.0 + (2.0 * ln / self.lanes)
                             self._draw_quad(screen, lc, sx1 + sw1 * frac, sy1, l_w1, sx2 + sw2 * frac, sy2, l_w2)
 
-            # Render roadside billboard props clipped cleanly above hill crests (`clip_y`)
+            # Render roadside billboard props clipped cleanly above hill crests (`clip_y`) with smooth near fade
             if seg.props:
+                max_vis_y = min(sh, int(clip_y))
                 for prop in seg.props:
                     dest_w = int(sw1 * 0.54 * float(prop.scale))
                     dest_h = dest_w
-                    if dest_w < 3 or dest_w > sw * 2:
+                    if dest_w < 3 or dest_w > max_prop_w:
                         continue
+                    fade = 1.0
+                    if dest_w > fade_start_w:
+                        fade = max(0.0, min(1.0, (max_prop_w - dest_w) / max(1.0, max_prop_w - fade_start_w)))
+                    if fade <= 1e-3:
+                        continue
+
                     px = int(sx1 + sw1 * float(prop.offset_x) - dest_w * 0.5)
                     py = int(sy1 - dest_h)
                     if py >= sh:
                         continue
-                    clip_h = min(dest_h, int(clip_y) - py)
-                    if clip_h <= 1:
-                        continue
+
                     src_surf = prop.texture.to_surface()
-                    scaled = pygame.transform.scale(src_surf, (dest_w, dest_h))
-                    if clip_h < dest_h:
-                        screen.blit(scaled, (px, py), pygame.Rect(0, 0, dest_w, clip_h))
+                    if dest_w > sw:
+                        vis_x0 = max(0, px)
+                        vis_x1 = min(sw, px + dest_w)
+                        vis_y0 = max(0, py)
+                        vis_y1 = min(max_vis_y, py + dest_h)
+                        if vis_x1 <= vis_x0 or vis_y1 <= vis_y0:
+                            continue
+                        # Crop to visible viewport sub-rect before scaling to avoid large off-screen allocations
+                        src_w, src_h = src_surf.get_size()
+                        u0 = int(math.floor(((vis_x0 - px) / dest_w) * src_w))
+                        u1 = int(math.ceil(((vis_x1 - px) / dest_w) * src_w))
+                        v0 = int(math.floor(((vis_y0 - py) / dest_h) * src_h))
+                        v1 = int(math.ceil(((vis_y1 - py) / dest_h) * src_h))
+                        u0 = max(0, min(src_w - 1, u0))
+                        v0 = max(0, min(src_h - 1, v0))
+                        u1 = max(u0 + 1, min(src_w, u1))
+                        v1 = max(v0 + 1, min(src_h, v1))
+                        sub = src_surf.subsurface(pygame.Rect(u0, v0, u1 - u0, v1 - v0))
+                        scaled = pygame.transform.scale(sub, (vis_x1 - vis_x0, vis_y1 - vis_y0))
+                        if fade < 0.999:
+                            scaled.set_alpha(max(1, int(round(255.0 * fade))))
+                        screen.blit(scaled, (vis_x0, vis_y0))
                     else:
-                        screen.blit(scaled, (px, py))
+                        clip_h = min(dest_h, int(clip_y) - py)
+                        if clip_h <= 1:
+                            continue
+                        scaled = pygame.transform.scale(src_surf, (dest_w, dest_h))
+                        if fade < 0.999:
+                            scaled.set_alpha(max(1, int(round(255.0 * fade))))
+                        if clip_h < dest_h:
+                            screen.blit(scaled, (px, py), pygame.Rect(0, 0, dest_w, clip_h))
+                        else:
+                            screen.blit(scaled, (px, py))
                     props_drawn += 1
 
         return {"segments_drawn": sum(1 for item in projected if item[11]), "props_drawn": props_drawn}

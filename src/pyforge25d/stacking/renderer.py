@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Sequence
 import pygame
 
+from ..core.lighting import validate_finite
 from .camera import StackCamera
 from .stack import VoxelSliceStack
 
@@ -87,6 +88,14 @@ class StackRenderer:
         camera: StackCamera,
         objects: Sequence[StackedObject],
     ) -> dict[str, int]:
+        validate_finite(
+            "StackCamera",
+            x=camera.x,
+            y=camera.y,
+            zoom=camera.zoom,
+            rotation=camera.rotation,
+            tilt=camera.tilt,
+        )
         sw, sh = screen.get_size()
         screen.fill(self.ground_color)
         if self.grid_enabled:
@@ -110,18 +119,25 @@ class StackRenderer:
             comb_scale = obj.scale * zoom
             sx, sy_ground = camera.world_to_screen(obj.x, obj.y, 0.0, (sw, sh))
             sy_base = sy_ground - obj.z * zoom
+            step_px = float(obj.slice_spacing) * zoom * (1.25 - 0.55 * tilt)
 
-            # Quick viewport cull
-            if sx < -256 or sx > sw + 256 or sy_base < -256 or sy_base > sh + 256:
+            # Size-aware viewport cull (accounts for rotated slice extent, stack height, and shadow offset)
+            half_rad = 0.5 * obj.stack.max_slice_diag * comb_scale + 8.0
+            stack_h = len(obj.stack.slices) * max(0.0, step_px)
+            top_y = sy_base - stack_h - half_rad * tilt
+            bot_y = max(sy_base, sy_ground) + half_rad * tilt + 6.0
+            if sx + half_rad < 0.0 or sx - half_rad > sw or bot_y < 0.0 or top_y > sh:
                 continue
 
             if obj.cast_shadow:
                 sh_surf = obj.stack.get_shadow_surface(comb_angle, scale=comb_scale, tilt=tilt, alpha=obj.shadow_alpha)
                 if sh_surf is not None:
-                    screen.blit(sh_surf, (int(sx - sh_surf.get_width() * 0.5 + 3), int(sy_ground - sh_surf.get_height() * 0.5 + 3)))
+                    screen.blit(
+                        sh_surf,
+                        (int(sx - sh_surf.get_width() * 0.5 + 3), int(sy_ground - sh_surf.get_height() * 0.5 + 3)),
+                    )
 
             rot_slices = obj.stack.get_rotated_slices(comb_angle, scale=comb_scale, tilt=tilt)
-            step_px = float(obj.slice_spacing) * zoom * (1.25 - 0.55 * tilt)
             cur_y = sy_base
             for sl in rot_slices:
                 screen.blit(sl, (int(sx - sl.get_width() * 0.5), int(cur_y - sl.get_height() * 0.5)))

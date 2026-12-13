@@ -7,7 +7,7 @@
 
 **PyForge2.5D** (`import pyforge25d`) is a 100% game-agnostic, modular **2.5D / pseudo-3D rendering library for Pygame & NumPy** (zero OpenGL), part of the **PyForge** ecosystem alongside [`PyForgeUI`](https://github.com/Drakonosinc/PyForgeUI), [`PyForgeFX`](https://github.com/Drakonosinc/PyForgeFX), [`PyForgeAI`](https://github.com/Drakonosinc/PyForgeAI), and [`PyForge3D`](https://github.com/Drakonosinc/PyForge3D).
 
-Every renderer outputs directly to any standard `pygame.Surface` so you can layer HUDs, menus, and particle effects cleanly on top, and includes an optional **auto-compiled C99 native accelerator** (`_native_25d.c`) with a 100% portable vectorized NumPy fallback.
+Every renderer outputs directly to any standard `pygame.Surface` so you can layer HUDs, menus, and particle effects cleanly on top, and includes an optional **C99 native accelerator** (`_native_25d.c` — prebuilt in binary wheels or auto-compiled on import) with a 100% portable vectorized NumPy fallback.
 
 ---
 
@@ -15,12 +15,14 @@ Every renderer outputs directly to any standard `pygame.Surface` so you can laye
 
 | Submodule | Style | Highlights |
 | :--- | :--- | :--- |
-| **`pyforge25d.raycaster`** | *DOOM / Wolfenstein 3D* | Textured DDA walls, recessed animated **sliding doors**, perspective **floor & ceiling casting**, Y-shear look & eye height, up to 16 dynamic `PointLight25D`s, linear fog, per-column Z-buffered **1/4/8-angle billboards**, sliding circle collision & minimap |
-| **`pyforge25d.stacking`** | *Volumetric Sprite Stacking* | Bottom-to-top 2D RGBA slice stacking, horizontal/vertical spritesheet slicing, **LRU angle-quantized rotation cache**, camera pan/zoom/rotation/tilt, and soft footprint drop shadows |
-| **`pyforge25d.mode7`** | *SNES Mode-7 & OutRun* | Perspective Mode-7 ground plane with depth-sorted sprites & fog **plus** a classic **OutRun** segmented curved/hilly highway renderer with hill-crest horizon clipping & roadside props |
-| **`pyforge25d.isometric`** | *Isometric 2.5D & Bridges* | Unit-stacked `(gx, gy, z)` elevation blocks & overhangs, **pre-warped textured face surface cache**, hidden-block culling, painter-order entities with shadows, dynamic point lights, and exact front-to-back height-aware mouse picking |
+| **`pyforge25d.raycaster`** | *DOOM / Wolfenstein 3D* | Textured DDA walls, recessed animated **sliding doors**, perspective **floor & ceiling casting**, Y-shear look & eye height, up to 16 nearest dynamic `PointLight25D`s (3D `z`), linear fog, C99/NumPy Z-buffered **1/4/8-angle billboards**, swept sliding circle collision & minimap |
+| **`pyforge25d.stacking`** | *Volumetric Sprite Stacking* | Bottom-to-top 2D RGBA slice stacking, horizontal/vertical spritesheet slicing, **LRU angle-quantized rotation cache**, camera pan/zoom/rotation/tilt, size-aware culling, and soft footprint drop shadows |
+| **`pyforge25d.mode7`** | *SNES Mode-7 & OutRun* | Perspective Mode-7 ground plane with depth-sorted sprites & fog **plus** a classic **OutRun** segmented curved/hilly highway renderer (`RoadTrack.close()` loop helper), hill-crest horizon clipping & roadside props |
+| **`pyforge25d.isometric`** | *Isometric 2.5D & Bridges* | Unit-stacked `(gx, gy, z)` elevation blocks & overhangs, **pre-warped textured face surface cache**, hidden-block culling, painter-order entities with shadows, brightening/darkening dynamic point lights, and fast height-aware mouse picking |
 
 All four engines share **`pyforge25d.core`**: `Texture25D`, 11 zero-asset `ProceduralTextures`, `Fog25D`, `AmbientLight25D`, `PointLight25D`, `PixelBuffer`, and `native_bridge`.
+
+> **Performance Tip (`IsoMap` & `Texture25D`):** Share `Texture25D` instances across tiles in `IsoMap` so `IsoRenderer`'s pre-warped block surface cache achieves near-100% cache hits. If you mutate `tex.rgb` or `tex.alpha` in place, caches detect the change automatically (and you can call `tex.mark_dirty()` explicitly if desired).
 
 ---
 
@@ -32,7 +34,7 @@ cd PyForge2.5D
 pip install -e .
 ```
 
-*(If `gcc` or `clang` is installed on `PATH`, the C99 accelerator builds automatically on first import. Otherwise `pyforge25d` falls back transparently to pure vectorized NumPy.)*
+*(Prebuilt wheels bundle the compiled C99 accelerator. When installing from source with `gcc`, `clang`, `cc`, or MSVC `cl` on `PATH`, `_native_25d.c` compiles automatically into an ABI/hash-tagged cache on first import; otherwise `pyforge25d` falls back transparently to pure vectorized NumPy.)*
 
 ---
 
@@ -72,6 +74,8 @@ pygame.display.flip()
 Run the playable 4-engine showcase (press **`[1]`–`[4]`** to switch engines live, **`[N]`** to toggle C99 vs NumPy):
 
 ```bash
+python -m pyforge25d
+# or:
 python demo_25d_showcase.py
 ```
 

@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import itertools
+import zlib
+
 import numpy as np
 import pygame
+
+_TEX_UID_COUNTER = itertools.count(1)
 
 
 class Texture25D:
@@ -32,7 +37,33 @@ class Texture25D:
         self.height: int = int(self.rgb.shape[0])
         self.width: int = int(self.rgb.shape[1])
         self.has_cutout: bool = bool(self.alpha is not None and np.any(self.alpha < 250))
+        self._uid: int = next(_TEX_UID_COUNTER)
+        self._version: int = 0
         self._surface_cache: pygame.Surface | None = None
+        self._surface_cache_sig: int | None = None
+
+    def mark_dirty(self) -> None:
+        """Invalidate cached representations after in-place pixel mutations."""
+        self._version += 1
+        self._surface_cache = None
+        self._surface_cache_sig = None
+
+    def content_hash(self) -> int:
+        """Compute a fast content signature reflecting in-place RGB/alpha edits and version."""
+        rgb_c = self.rgb if self.rgb.flags["C_CONTIGUOUS"] else np.ascontiguousarray(self.rgb)
+        h = zlib.crc32(rgb_c)
+        h = zlib.crc32(
+            f"{self._version}:{self.height}x{self.width}:{self.alpha is not None}".encode("ascii"),
+            h,
+        )
+        if self.alpha is not None:
+            alp_c = self.alpha if self.alpha.flags["C_CONTIGUOUS"] else np.ascontiguousarray(self.alpha)
+            h = zlib.crc32(alp_c, h)
+        return h
+
+    def cache_key(self) -> tuple[int, int]:
+        """Return a collision-free cache key `(unique_id, content_hash)`."""
+        return (self._uid, self.content_hash())
 
     @classmethod
     def solid(cls, width: int, height: int, color: tuple[int, int, int] | tuple[int, int, int, int]) -> Texture25D:
@@ -50,16 +81,20 @@ class Texture25D:
         rgb_wh = pygame.surfarray.array3d(surface)
         rgb = np.ascontiguousarray(np.transpose(rgb_wh, (1, 0, 2)), dtype=np.uint8)
         alpha: np.ndarray | None = None
-        if surface.get_flags() & pygame.SRCALPHA or surface.get_bitsize() == 32:
+        if bool(surface.get_flags() & pygame.SRCALPHA):
             try:
                 alp_wh = pygame.surfarray.array_alpha(surface)
                 alpha = np.ascontiguousarray(alp_wh.T, dtype=np.uint8)
             except Exception:
                 alpha = None
-        if alpha is None and surface.get_colorkey() is not None:
-            ck = surface.get_colorkey()[:3]
+        ck = surface.get_colorkey()
+        if ck is not None:
             mask = (rgb[:, :, 0] == ck[0]) & (rgb[:, :, 1] == ck[1]) & (rgb[:, :, 2] == ck[2])
-            alpha = np.where(mask, 0, 255).astype(np.uint8)
+            if alpha is None:
+                alpha = np.where(mask, 0, 255).astype(np.uint8)
+            else:
+                alpha = alpha.copy()
+                alpha[mask] = 0
         return cls(rgb, alpha=alpha)
 
     @classmethod
@@ -70,7 +105,8 @@ class Texture25D:
         return cls.from_surface(surf)
 
     def to_surface(self) -> pygame.Surface:
-        if self._surface_cache is not None:
+        sig = self.content_hash()
+        if self._surface_cache is not None and self._surface_cache_sig == sig:
             return self._surface_cache
         rgb_wh = np.ascontiguousarray(np.transpose(self.rgb, (1, 0, 2)))
         if self.alpha is not None:
@@ -83,6 +119,7 @@ class Texture25D:
             surf = pygame.Surface((self.width, self.height))
             pygame.surfarray.blit_array(surf, rgb_wh)
         self._surface_cache = surf
+        self._surface_cache_sig = sig
         return surf
 
 

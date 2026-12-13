@@ -3,10 +3,17 @@ from __future__ import annotations
 from collections import OrderedDict
 import math
 from typing import Sequence
+import warnings
 import numpy as np
 import pygame
 
-from ..core.lighting import AmbientLight25D, PointLight25D, compute_point_lighting
+from ..core.lighting import (
+    AmbientLight25D,
+    PointLight25D,
+    compute_point_lighting,
+    select_active_lights,
+    validate_finite,
+)
 from ..core.texture import Texture25D
 from .camera import IsoCamera
 from .iso_map import IsoEntity, IsoMap, IsoTile
@@ -18,7 +25,7 @@ class IsoRenderer:
       - Vectorized pre-warped textured isometric block caching (zero per-frame affine warping!)
       - Hidden-block occlusion culling for stacked columns
       - Painter-order sorting of tiles & fractional-coordinate entities with drop shadows
-      - `AmbientLight25D` + `PointLight25D` illumination tinting and hover highlight outlines
+      - `AmbientLight25D` + `PointLight25D` illumination tinting (supporting both darkening and brightening)
     """
 
     def __init__(
@@ -32,7 +39,8 @@ class IsoRenderer:
         self.max_cache_entries: int = max(32, int(max_cache_entries))
         self._face_cache: OrderedDict[tuple, pygame.Surface] = OrderedDict()
         self._shadow_cache: OrderedDict[tuple[int, int], pygame.Surface] = OrderedDict()
-        self._entity_cache: OrderedDict[tuple[int, int, int], pygame.Surface] = OrderedDict()
+        self._entity_cache: OrderedDict[tuple[tuple[int, int], int, int], pygame.Surface] = OrderedDict()
+        self._warned_light_limit: bool = False
 
     @staticmethod
     def _build_block_surface(tile: IsoTile, tw: int, th: int, eh: int) -> pygame.Surface:
@@ -45,11 +53,13 @@ class IsoRenderer:
 
         rgba = np.zeros((total_h, w, 4), dtype=np.uint8)
         yy, xx = np.mgrid[0:total_h, 0:w].astype(np.float32)
+        px = xx + 0.5
+        py = yy + 0.5
 
-        # 1. Top Diamond: u in [0,1), v in [0,1)
-        u_top = ((xx - half_w) / max(1.0, half_w) + yy / max(1.0, half_h)) * 0.5
-        v_top = (yy / max(1.0, half_h) - (xx - half_w) / max(1.0, half_w)) * 0.5
-        top_mask = (u_top >= 0.0) & (u_top < 1.0) & (v_top >= 0.0) & (v_top < 1.0)
+        # 1. Top Diamond: u in [0,1], v in [0,1] evaluated at pixel centers
+        u_top = ((px - half_w) / max(1.0, half_w) + py / max(1.0, half_h)) * 0.5
+        v_top = (py / max(1.0, half_h) - (px - half_w) / max(1.0, half_w)) * 0.5
+        top_mask = (u_top >= -1e-4) & (u_top <= 1.0 + 1e-4) & (v_top >= -1e-4) & (v_top <= 1.0 + 1e-4)
         if np.any(top_mask):
             if tile.top_texture is not None:
                 tex = tile.top_texture
@@ -60,11 +70,18 @@ class IsoRenderer:
                 rgba[top_mask, :3] = np.array(tile.top_color, dtype=np.uint8)
             rgba[top_mask, 3] = 255
 
-        # 2. Left Side Parallelogram (West -> South): x in [0, half_w), shaded 0.80x
-        u_l = xx / max(1.0, half_w)
+        # 2. Left Side Parallelogram (West -> South): x < half_w, shaded 0.80x
+        u_l = px / max(1.0, half_w)
         y_l_top = half_h + u_l * half_h
-        v_l = (yy - y_l_top) / max(1.0, float(h_side))
-        left_mask = (~top_mask) & (xx < half_w) & (u_l >= 0.0) & (u_l < 1.0) & (v_l >= 0.0) & (v_l < 1.0)
+        v_l = (py - y_l_top) / max(1.0, float(h_side))
+        left_mask = (
+            (~top_mask)
+            & (px < half_w)
+            & (u_l >= -1e-4)
+            & (u_l <= 1.0 + 1e-4)
+            & (v_l >= -1e-4)
+            & (v_l <= 1.0 + 1e-4)
+        )
         if np.any(left_mask):
             if tile.side_left_texture is not None:
                 tex = tile.side_left_texture
@@ -75,11 +92,18 @@ class IsoRenderer:
                 rgba[left_mask, :3] = np.array(tile.left_color, dtype=np.uint8)
             rgba[left_mask, 3] = 255
 
-        # 3. Right Side Parallelogram (South -> East): x in [half_w, w), shaded 0.60x
-        u_r = (xx - half_w) / max(1.0, half_w)
+        # 3. Right Side Parallelogram (South -> East): x >= half_w, shaded 0.60x
+        u_r = (px - half_w) / max(1.0, half_w)
         y_r_top = h_top - u_r * half_h
-        v_r = (yy - y_r_top) / max(1.0, float(h_side))
-        right_mask = (~top_mask) & (xx >= half_w) & (u_r >= 0.0) & (u_r < 1.0) & (v_r >= 0.0) & (v_r < 1.0)
+        v_r = (py - y_r_top) / max(1.0, float(h_side))
+        right_mask = (
+            (~top_mask)
+            & (px >= half_w)
+            & (u_r >= -1e-4)
+            & (u_r <= 1.0 + 1e-4)
+            & (v_r >= -1e-4)
+            & (v_r <= 1.0 + 1e-4)
+        )
         if np.any(right_mask):
             if tile.side_right_texture is not None:
                 tex = tile.side_right_texture
@@ -98,11 +122,29 @@ class IsoRenderer:
         del alp_v
         return surf
 
-    def _get_block_surface(self, tile: IsoTile, tw: int, th: int, eh: int) -> pygame.Surface:
+    @staticmethod
+    def _tex_sig(tex: Texture25D | None, fallback_color: tuple[int, int, int], memo: dict[int, tuple[int, int]]) -> tuple:
+        if tex is None:
+            return fallback_color
+        obj_id = id(tex)
+        sig = memo.get(obj_id)
+        if sig is None:
+            sig = tex.cache_key()
+            memo[obj_id] = sig
+        return sig
+
+    def _get_block_surface(
+        self,
+        tile: IsoTile,
+        tw: int,
+        th: int,
+        eh: int,
+        tex_sig_memo: dict[int, tuple[int, int]],
+    ) -> pygame.Surface:
         key = (
-            id(tile.top_texture.rgb) if tile.top_texture is not None else tile.top_color,
-            id(tile.side_left_texture.rgb) if tile.side_left_texture is not None else tile.left_color,
-            id(tile.side_right_texture.rgb) if tile.side_right_texture is not None else tile.right_color,
+            self._tex_sig(tile.top_texture, tile.top_color, tex_sig_memo),
+            self._tex_sig(tile.side_left_texture, tile.left_color, tex_sig_memo),
+            self._tex_sig(tile.side_right_texture, tile.right_color, tex_sig_memo),
             tw,
             th,
             eh,
@@ -130,8 +172,19 @@ class IsoRenderer:
             self._shadow_cache.popitem(last=False)
         return sh_s
 
-    def _get_entity_surface(self, texture: Texture25D, dw: int, dh: int) -> pygame.Surface:
-        key = (id(texture.rgb), dw, dh)
+    def _get_entity_surface(
+        self,
+        texture: Texture25D,
+        dw: int,
+        dh: int,
+        tex_sig_memo: dict[int, tuple[int, int]],
+    ) -> pygame.Surface:
+        obj_id = id(texture)
+        sig = tex_sig_memo.get(obj_id)
+        if sig is None:
+            sig = texture.cache_key()
+            tex_sig_memo[obj_id] = sig
+        key = (sig, dw, dh)
         cached = self._entity_cache.get(key)
         if cached is not None:
             self._entity_cache.move_to_end(key)
@@ -144,13 +197,27 @@ class IsoRenderer:
         return spr_s
 
     def _get_tinted_surface(self, base: pygame.Surface, mult_rgb: tuple[float, float, float]) -> pygame.Surface:
-        mr = max(0, min(255, int(round(mult_rgb[0] * 255.0))))
-        mg = max(0, min(255, int(round(mult_rgb[1] * 255.0))))
-        mb = max(0, min(255, int(round(mult_rgb[2] * 255.0))))
-        if mr >= 252 and mg >= 252 and mb >= 252:
+        r = max(0.0, float(mult_rgb[0]))
+        g = max(0.0, float(mult_rgb[1]))
+        b = max(0.0, float(mult_rgb[2]))
+        if abs(r - 1.0) < 0.01 and abs(g - 1.0) < 0.01 and abs(b - 1.0) < 0.01:
             return base
+        if r <= 1.005 and g <= 1.005 and b <= 1.005:
+            mr = max(0, min(255, int(round(r * 255.0))))
+            mg = max(0, min(255, int(round(g * 255.0))))
+            mb = max(0, min(255, int(round(b * 255.0))))
+            tinted = base.copy()
+            tinted.fill((mr, mg, mb, 255), special_flags=pygame.BLEND_RGBA_MULT)
+            return tinted
+
+        # Brightening (> 1.0 on at least one channel): scale RGB in fixed-point while preserving alpha
         tinted = base.copy()
-        tinted.fill((mr, mg, mb, 255), special_flags=pygame.BLEND_RGBA_MULT)
+        px = pygame.surfarray.pixels3d(tinted)
+        q = np.clip(np.round(np.array((r, g, b), dtype=np.float32) * 128.0), 0.0, 2048.0).astype(np.uint16)
+        scaled = (px.astype(np.uint16) * q) >> 7
+        np.minimum(scaled, 255, out=scaled)
+        px[:] = scaled.astype(np.uint8)
+        del px
         return tinted
 
     def render(
@@ -162,13 +229,24 @@ class IsoRenderer:
         lights: Sequence[PointLight25D] = (),
         highlight_tile: IsoTile | None = None,
     ) -> dict[str, int]:
+        validate_finite("IsoCamera", x=camera.x, y=camera.y, zoom=camera.zoom)
         sw, sh = screen.get_size()
         screen.fill(self.bg_color)
         zoom = max(0.1, float(camera.zoom))
-        tw = max(8, int(round(camera.tile_w * zoom)))
-        th = max(4, int(round(camera.tile_h * zoom)))
-        eh = max(4, int(round(camera.elevation_px * zoom)))
-        half_w = tw // 2
+        half_w = max(4, int(math.ceil(camera.tile_w * zoom * 0.5)))
+        tw = half_w * 2
+        half_h = max(2, int(math.ceil(camera.tile_h * zoom * 0.5)))
+        th = half_h * 2
+        eh = max(4, int(math.ceil(camera.elevation_px * zoom)))
+
+        active_lights, truncated = select_active_lights(lights, float(camera.x), float(camera.y), 16)
+        if truncated and not self._warned_light_limit:
+            self._warned_light_limit = True
+            warnings.warn(
+                "IsoRenderer: more than 16 PointLight25D sources provided; using the 16 closest lights.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         # Collect visible tiles (skip completely hidden interior column blocks!) and entities into unified painter list
         draw_list: list[tuple] = []
@@ -185,38 +263,56 @@ class IsoRenderer:
             draw_list.append((tile.gx + tile.gy, tile.z, float(tile.gx + tile.gy), 0, tile, sx, sy))
 
         for ent in entities:
-            if not ent.visible:
+            if not ent.visible or ent.scale <= 1e-4:
                 continue
             sx, sy = camera.grid_to_screen(ent.gx, ent.gy, z=float(ent.z), screen_size=(sw, sh))
-            if sx < -160 or sx > sw + 160 or sy < -160 or sy > sh + 160:
+            dw = max(4, int(round(tw * 0.72 * ent.scale)))
+            dh = max(4, int(round(dw * (ent.texture.height / max(1, ent.texture.width)))))
+            ax, ay = ent.anchor
+            ex0 = sx - dw * ax
+            ey0 = sy - dh * ay
+            ex1 = ex0 + dw
+            ey1 = ey0 + dh
+            if ent.cast_shadow:
+                sh_w = max(8, int(tw * 0.44 * ent.scale))
+                sh_h = max(4, int(th * 0.44 * ent.scale))
+                ex0 = min(ex0, sx - sh_w * 0.5)
+                ex1 = max(ex1, sx + sh_w * 0.5)
+                ey0 = min(ey0, sy - sh_h * 0.5)
+                ey1 = max(ey1, sy + sh_h * 0.5)
+            if ex1 < -4 or ex0 > sw + 4 or ey1 < -4 or ey0 > sh + 4:
                 continue
             cgx = int(math.floor(ent.gx))
             cgy = int(math.floor(ent.gy))
             cz = int(math.floor(ent.z))
-            draw_list.append((cgx + cgy, cz, float(ent.gx + ent.gy), 1, ent, sx, sy))
+            draw_list.append((cgx + cgy, cz, float(ent.gx + ent.gy), 1, ent, sx, sy, dw, dh))
 
         draw_list.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
 
-        # Batch-compute lighting once for all draw items
+        # Batch-compute lighting once for all draw items (including 3D Z elevation)
         n_items = len(draw_list)
         if n_items > 0:
             wx_arr = np.empty((n_items,), dtype=np.float32)
             wy_arr = np.empty((n_items,), dtype=np.float32)
+            wz_arr = np.empty((n_items,), dtype=np.float32)
             for idx, item in enumerate(draw_list):
                 obj = item[4]
                 if item[3] == 0:
                     wx_arr[idx] = obj.gx + 0.5
                     wy_arr[idx] = obj.gy + 0.5
+                    wz_arr[idx] = obj.z + 0.5
                 else:
                     wx_arr[idx] = float(obj.gx)
                     wy_arr[idx] = float(obj.gy)
-            lit_arr = compute_point_lighting(wx_arr, wy_arr, self.ambient, lights)
+                    wz_arr[idx] = float(obj.z)
+            lit_arr = compute_point_lighting(wx_arr, wy_arr, self.ambient, active_lights, wz=wz_arr)
         else:
             lit_arr = np.zeros((0, 3), dtype=np.float32)
 
         tiles_drawn = 0
         entities_drawn = 0
         hl_key = (highlight_tile.gx, highlight_tile.gy, highlight_tile.z) if highlight_tile is not None else None
+        tex_sig_memo: dict[int, tuple[int, int]] = {}
 
         for idx, item in enumerate(draw_list):
             kind = item[3]
@@ -225,7 +321,7 @@ class IsoRenderer:
             mult = (float(lit_arr[idx, 0]), float(lit_arr[idx, 1]), float(lit_arr[idx, 2]))
 
             if kind == 0:
-                base_surf = self._get_block_surface(obj, tw, th, eh)
+                base_surf = self._get_block_surface(obj, tw, th, eh, tex_sig_memo)
                 final_surf = self._get_tinted_surface(base_surf, mult)
                 screen.blit(final_surf, (int(round(sx - half_w)), int(round(sy))))
                 tiles_drawn += 1
@@ -239,14 +335,13 @@ class IsoRenderer:
                     pygame.draw.polygon(screen, (255, 232, 88), pts, 2)
             else:
                 ent: IsoEntity = obj
+                dw, dh = item[7], item[8]
                 if ent.cast_shadow:
                     sh_w = max(8, int(tw * 0.44 * ent.scale))
                     sh_h = max(4, int(th * 0.44 * ent.scale))
                     sh_s = self._get_shadow_surface(sh_w, sh_h)
                     screen.blit(sh_s, (int(round(sx - sh_w * 0.5)), int(round(sy - sh_h * 0.5))))
-                dw = max(4, int(round(tw * 0.72 * ent.scale)))
-                dh = max(4, int(round(dw * (ent.texture.height / max(1, ent.texture.width)))))
-                spr_s = self._get_entity_surface(ent.texture, dw, dh)
+                spr_s = self._get_entity_surface(ent.texture, dw, dh, tex_sig_memo)
                 spr_s = self._get_tinted_surface(spr_s, mult)
                 ax, ay = ent.anchor
                 screen.blit(spr_s, (int(round(sx - dw * ax)), int(round(sy - dh * ay))))

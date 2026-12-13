@@ -233,6 +233,8 @@ class TestPyForge25D(unittest.TestCase):
         )
         self.assertGreater(stats_dark["columns"], 0)
         self.assertGreaterEqual(stats_dark["sprites_drawn"], 1)
+        self.assertGreater(stats_lit["columns"], 0)
+        self.assertGreaterEqual(stats_lit["sprites_drawn"], 1)
         # Dynamic point light must measurably brighten the scene!
         mean_dark = float(pygame.surfarray.array3d(surf_dark).mean())
         mean_lit = float(pygame.surfarray.array3d(surf_lit).mean())
@@ -304,7 +306,7 @@ class TestPyForge25D(unittest.TestCase):
         self.assertGreater(cx_px[0], cx_px[2] + 80)
 
     def test_04_mode7_plane_and_outrun_pseudo_road(self) -> None:
-        from pyforge25d.core import Fog25D, ProceduralTextures, Texture25D
+        from pyforge25d.core import Fog25D, ProceduralTextures
         from pyforge25d.mode7 import (
             Mode7Camera,
             Mode7Renderer,
@@ -411,6 +413,8 @@ class TestPyForge25D(unittest.TestCase):
         )
         self.assertGreater(s_dark["tiles_drawn"], 30)
         self.assertEqual(s_dark["entities_drawn"], 1)
+        self.assertGreater(s_lit["tiles_drawn"], 30)
+        self.assertEqual(s_lit["entities_drawn"], 1)
         self.assertGreater(len(renderer._face_cache), 0)
         mean_dark = float(pygame.surfarray.array3d(surf_dark).mean())
         mean_lit = float(pygame.surfarray.array3d(surf_lit).mean())
@@ -586,7 +590,6 @@ class TestPyForge25D(unittest.TestCase):
         self.assertGreaterEqual(st_close["props_drawn"], 1)
 
     def test_08_deferred_minor_improvements(self) -> None:
-        import os
         import pyforge25d as pf
         from pyforge25d.core import native_bridge
 

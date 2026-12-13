@@ -8,7 +8,7 @@ Four standalone 2.5D engines sharing textures, fog, dynamic point lighting, and 
   - `pyforge25d.isometric`: Unit-stacked isometric 2.5D elevation engine with exact picking & cached faces
 """
 
-__version__ = "1.0.0"
+from ._version import __version__
 
 from .core import (
     AmbientLight25D,

@@ -7,7 +7,7 @@ import numpy as np
 import pygame
 
 from ..core.framebuffer import PixelBuffer
-from ..core.lighting import Fog25D
+from ..core.lighting import Fog25D, validate_finite
 from ..core.texture import Texture25D
 
 
@@ -155,20 +155,27 @@ class Mode7Renderer:
             dx = sp.x - camera.x
             dy = sp.y - camera.y
             depth = dx * dir_x + dy * dir_y
-            if depth > 2.0:
+            if depth > 1.0:
                 ordered.append((depth, sp))
         ordered.sort(key=lambda item: item[0], reverse=True)
 
         drawn = 0
         fog_c = np.array(self.fog.color, dtype=np.float32)
         cam_h = max(1.0, float(camera.height))
+        max_spr_px = rh * 6.0
         for depth, sp in ordered:
             sx = sp.x - camera.x
             sy = sp.y - camera.y
             trans_x = (-sx * dir_y + sy * dir_x) * inv_plane
             screen_cx = (rw * 0.5) * (1.0 + trans_x / depth)
             spr_px = (focal_px / depth) * float(sp.scale)
-            if spr_px < 1.5 or spr_px > rh * 4.0:
+            if spr_px < 1.5 or spr_px > max_spr_px:
+                continue
+
+            fade_d = min(1.0, (depth - 1.0) / 5.0)
+            fade_s = min(1.0, (max_spr_px - spr_px) / max(1.0, rh * 3.5))
+            near_alpha = min(fade_d, fade_s)
+            if near_alpha <= 1e-3:
                 continue
 
             bot_y = horizon + ((cam_h - float(sp.z)) * focal_px) / depth
@@ -185,13 +192,29 @@ class Mode7Renderer:
             if self.fog.enabled:
                 f = float(self.fog.factor(depth))
                 if f > 0.0:
-                    src_rgb = np.clip(src_rgb.astype(np.float32) * (1.0 - f) + fog_c * f, 0.0, 255.0).astype(np.uint8)
+                    src_rgb = np.clip(
+                        src_rgb.astype(np.float32) * (1.0 - f) + fog_c * f,
+                        0.0,
+                        255.0,
+                    ).astype(np.uint8)
             xs = np.arange(x0, x1, dtype=np.float32)
             ys = np.arange(y0, y1, dtype=np.float32)
             tx = np.clip(((xs - (screen_cx - spr_px * 0.5)) * (tex.width / spr_px)).astype(np.int32), 0, tex.width - 1)
             ty = np.clip(((ys - top_y) * (tex.height / spr_px)).astype(np.int32), 0, tex.height - 1)
             patch_u8 = src_rgb[ty[:, None], tx[None, :]]
-            if tex.alpha is not None:
+
+            if near_alpha < 0.999:
+                dest = rgb[y0:y1, x0:x1, :]
+                blended = (
+                    dest.astype(np.float32) * (1.0 - near_alpha) + patch_u8.astype(np.float32) * near_alpha
+                ).astype(np.uint8)
+                if tex.alpha is not None:
+                    mask = tex.alpha[ty[:, None], tx[None, :]] >= 128
+                    dest[mask] = blended[mask]
+                    rgb[y0:y1, x0:x1, :] = dest
+                else:
+                    rgb[y0:y1, x0:x1, :] = blended
+            elif tex.alpha is not None:
                 mask = tex.alpha[ty[:, None], tx[None, :]] >= 128
                 dest = rgb[y0:y1, x0:x1, :]
                 dest[mask] = patch_u8[mask]
@@ -208,6 +231,16 @@ class Mode7Renderer:
         camera: Mode7Camera,
         sprites: Sequence[Mode7Sprite] = (),
     ) -> dict[str, int | bool]:
+        validate_finite(
+            "Mode7Camera",
+            x=camera.x,
+            y=camera.y,
+            height=camera.height,
+            angle=camera.angle,
+            pitch=camera.pitch,
+            fov=camera.fov,
+            horizon_ratio=camera.horizon_ratio,
+        )
         sw, sh = screen.get_size()
         rw = max(32, int(round(sw * self.render_scale)))
         rh = max(24, int(round(sh * self.render_scale)))
@@ -215,11 +248,14 @@ class Mode7Renderer:
         horizon = self._compute_horizon(rh, camera)
 
         used_native = False
-        if self.native_active:
-            from ..core.native_bridge import NATIVE_25D_LIB
+        from ..core.native_bridge import HAS_NATIVE_25D, NATIVE_25D_LIB
+
+        lib = NATIVE_25D_LIB
+        if self.use_native and HAS_NATIVE_25D and lib is not None:
             self._draw_sky(self._fb.rgb, horizon)
             tex = self.ground_texture
-            NATIVE_25D_LIB.pf25d_render_mode7(
+            tex_rgb = tex.rgb if tex.rgb.flags["C_CONTIGUOUS"] else np.ascontiguousarray(tex.rgb, dtype=np.uint8)
+            lib.pf25d_render_mode7(
                 self._fb.rgb.ctypes.data,
                 rw,
                 rh,
@@ -229,7 +265,7 @@ class Mode7Renderer:
                 max(1.0, float(camera.height)),
                 float(camera.angle),
                 float(camera.fov),
-                tex.rgb.ctypes.data,
+                tex_rgb.ctypes.data,
                 tex.width,
                 tex.height,
                 1 if self.wrap else 0,

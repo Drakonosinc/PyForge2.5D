@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import os
 import time
 
@@ -29,7 +28,7 @@ def main() -> None:
     pygame.init()
     screen = pygame.Surface((960, 540))
 
-    # 1. Raycaster setup (walls + doors + floor/ceiling + 2 lights + 3 sprites)
+    # 1. Raycaster setup (walls + doors + floor/ceiling + 2 lights + sprites)
     raw = [
         [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
         [1, 0, 0, 0, 1, 0, 0, 0, 0, 1],
@@ -49,10 +48,14 @@ def main() -> None:
         4: pf.ProceduralTextures.stone(64),
         5: pf.ProceduralTextures.door_metal(64),
     }
-    cam = pf.RayCamera(x=2.2, y=2.2, angle=0.2)
     sprites = [
         pf.BillboardSprite(3.2, 1.8, pf.ProceduralTextures.pillar_sprite(64), scale_w=0.65, scale_h=0.95),
         pf.BillboardSprite(2.5, 3.1, pf.ProceduralTextures.orb_sprite(64), z=0.2, scale_w=0.5, scale_h=0.5),
+    ]
+    orb64 = pf.ProceduralTextures.orb_sprite(64)
+    many_sprites = [
+        pf.BillboardSprite(1.6 + (i % 8) * 0.9, 1.6 + (i // 8) * 0.45, orb64, scale_w=0.4, scale_h=0.4)
+        for i in range(100)
     ]
     lights = [
         pf.PointLight25D(2.5, 3.1, radius=5.2, intensity=1.3),
@@ -66,6 +69,7 @@ def main() -> None:
     print("-" * 74)
     if pf.HAS_NATIVE_25D:
         bench("Raycaster C99   (scale=1.00, 960x540)", lambda i: ray_c99.render(screen, pf.RayCamera(2.2, 2.2, 0.2 + i * 0.03), gmap, sprites, lights))
+        bench("Raycaster C99   (100 sprites, 960x540)", lambda i: ray_c99.render(screen, pf.RayCamera(1.4, 1.4, 0.7 + i * 0.01), gmap, many_sprites, lights))
     bench("Raycaster NumPy (scale=0.50, 480x270)", lambda i: ray_np05.render(screen, pf.RayCamera(2.2, 2.2, 0.2 + i * 0.03), gmap, sprites, lights))
     bench("Raycaster NumPy (scale=0.75, 720x405)", lambda i: ray_np075.render(screen, pf.RayCamera(2.2, 2.2, 0.2 + i * 0.03), gmap, sprites, lights), frames=25)
 
@@ -78,7 +82,7 @@ def main() -> None:
     bench("Mode-7    NumPy (scale=0.50, 480x270)", lambda i: m7_np.render(screen, pf.Mode7Camera(64.0 + i * 2.0, 64.0, 32.0, i * 0.03)))
 
     tree_tex = pf.ProceduralTextures.tree_sprite(64)
-    track = pf.RoadTrack().add_straight(40).add_curve(60, 3.2, 40.0).add_hill(40, -40.0).add_curve(60, -2.8)
+    track = pf.RoadTrack().add_straight(40).add_curve(60, 3.2, 40.0).add_hill(40, -40.0).add_curve(60, -2.8).close(30)
     for idx in range(0, len(track.segments), 6):
         track.segments[idx].props.append(pf.RoadProp(-1.5, tree_tex))
         track.segments[idx].props.append(pf.RoadProp(1.5, tree_tex))
@@ -89,11 +93,10 @@ def main() -> None:
     car = pf.StackPrimitives.make_car()
     tree = pf.StackPrimitives.make_tree()
     objs = [pf.StackedObject(car if k % 2 == 0 else tree, x=(k % 8 - 3.5) * 32.0, y=(k // 8 - 1.5) * 32.0, angle=k * 0.4) for k in range(32)]
-    s_cam = pf.StackCamera(zoom=1.8, tilt=0.65)
     s_rend = pf.StackRenderer()
     bench("Sprite Stacking (32 objs, 960x540)", lambda i: s_rend.render(screen, pf.StackCamera(zoom=1.8, rotation=i * 0.05, tilt=0.65), objs))
 
-    # 4. Isometric (20x20 = 400 lit textured tiles)
+    # 4. Isometric (20x20 = 400 lit textured tiles) + 15k IsoMap build & pick_tile
     imap = pf.IsoMap()
     grass = pf.ProceduralTextures.grass(32)
     stone = pf.ProceduralTextures.stone(32)
@@ -104,6 +107,16 @@ def main() -> None:
     i_rend = pf.IsoRenderer(ambient=pf.AmbientLight25D(0.6))
     i_lights = [pf.PointLight25D(10.0, 10.0, radius=8.0, intensity=1.2)]
     bench("Isometric 2.5D  (400+ lit tiles)", lambda i: i_rend.render(screen, i_cam, imap, lights=i_lights))
+
+    t0 = time.perf_counter()
+    imap15 = pf.IsoMap()
+    for gx in range(125):
+        for gy in range(120):
+            imap15.set_column(gx, gy, height=1, top_texture=grass, side_texture=stone)
+    build_ms = (time.perf_counter() - t0) * 1000.0
+    print(f"{'IsoMap 15,000 tiles build':<46} {build_ms:7.2f} ms total")
+    icam15 = pf.IsoCamera(60.0, 60.0, zoom=1.0)
+    bench("IsoCamera.pick_tile (15,000 tiles)", lambda i: icam15.pick_tile(480, 270, imap15, screen), frames=50)
 
     pygame.quit()
 

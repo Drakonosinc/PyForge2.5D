@@ -1,8 +1,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+import math
+from typing import Sequence, overload
+import warnings
 import numpy as np
+
+
+def validate_finite(owner: str, **values: float) -> None:
+    """Validate that all named numeric inputs are finite, raising `ValueError` otherwise."""
+    for name, val in values.items():
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"{owner}.{name} must be finite, got {val!r}")
 
 
 @dataclass
@@ -13,6 +23,12 @@ class Fog25D:
     color: tuple[int, int, int] = (18, 22, 34)
     near: float = 3.0
     far: float = 16.0
+
+    @overload
+    def factor(self, dist: float) -> float: ...
+
+    @overload
+    def factor(self, dist: np.ndarray) -> np.ndarray: ...
 
     def factor(self, dist: float | np.ndarray) -> float | np.ndarray:
         if not self.enabled:
@@ -29,7 +45,7 @@ class Fog25D:
             return rgb
         f = self.factor(dist)
         if isinstance(f, np.ndarray):
-            f_exp = f[..., None]
+            f_exp: np.ndarray | float = f[..., None]
         else:
             f_exp = float(f)
         fog_c = np.array(self.color, dtype=np.float32)
@@ -57,21 +73,43 @@ class PointLight25D:
     color: tuple[int, int, int] = (255, 220, 150)
 
 
+def select_active_lights(
+    lights: Sequence[PointLight25D],
+    ref_x: float,
+    ref_y: float,
+    max_lights: int = 16,
+) -> tuple[list[PointLight25D], bool]:
+    """Return up to `max_lights` lights closest to `(ref_x, ref_y)` and whether truncation occurred."""
+    if len(lights) <= max_lights:
+        return list(lights), False
+    ordered = sorted(
+        lights,
+        key=lambda lg: (float(lg.x) - ref_x) ** 2 + (float(lg.y) - ref_y) ** 2,
+    )
+    return ordered[:max_lights], True
+
+
 def compute_point_lighting(
     wx: np.ndarray | float,
     wy: np.ndarray | float,
     ambient: AmbientLight25D | None = None,
     lights: Sequence[PointLight25D] = (),
+    wz: np.ndarray | float | None = None,
 ) -> np.ndarray:
     """
     Compute RGB lighting multiplier `(..., 3)` float32:
       `ambient_color_norm * ambient.intensity + sum_i(light_color_norm_i * intensity_i * max(0, 1 - d/r)^2)`
-    Up to 16 active lights are evaluated identically between pure NumPy and C99 kernels.
+    Up to 16 active lights (nearest when >16) are evaluated identically between pure NumPy and C99 kernels.
     """
     amb = ambient if ambient is not None else AmbientLight25D()
     wx_a = np.asarray(wx, dtype=np.float32)
     wy_a = np.asarray(wy, dtype=np.float32)
-    shape = np.broadcast_shapes(wx_a.shape, wy_a.shape)
+    if wz is not None:
+        wz_a: np.ndarray | None = np.asarray(wz, dtype=np.float32)
+        shape = np.broadcast_shapes(wx_a.shape, wy_a.shape, wz_a.shape)
+    else:
+        wz_a = None
+        shape = np.broadcast_shapes(wx_a.shape, wy_a.shape)
 
     amb_rgb = np.array(
         [
@@ -83,11 +121,26 @@ def compute_point_lighting(
     )
     out = np.broadcast_to(amb_rgb, shape + (3,)).copy()
 
-    for light in lights[:16]:
+    active_lights = lights
+    if len(lights) > 16:
+        ref_x = float(np.mean(wx_a)) if wx_a.size > 0 else 0.0
+        ref_y = float(np.mean(wy_a)) if wy_a.size > 0 else 0.0
+        active_lights, _ = select_active_lights(lights, ref_x, ref_y, 16)
+        warnings.warn(
+            "More than 16 PointLight25D sources provided; using the 16 closest lights.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    for light in active_lights:
         r = max(1e-4, float(light.radius))
         dx = wx_a - float(light.x)
         dy = wy_a - float(light.y)
-        dist = np.sqrt(dx * dx + dy * dy)
+        if wz_a is not None:
+            dz = wz_a - float(light.z)
+            dist = np.sqrt(dx * dx + dy * dy + dz * dz)
+        else:
+            dist = np.sqrt(dx * dx + dy * dy)
         t = np.maximum(0.0, 1.0 - dist / r)
         falloff = (t * t) * float(light.intensity)
         lr = light.color[0] / 255.0

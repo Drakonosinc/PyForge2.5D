@@ -26,6 +26,13 @@ class VoxelSliceStack:
         self._cache: OrderedDict[tuple[int, int, int], list[pygame.Surface]] = OrderedDict()
         self._shadow_cache: OrderedDict[tuple[int, int, int, int], pygame.Surface] = OrderedDict()
 
+    @property
+    def max_slice_diag(self) -> float:
+        """Maximum diagonal length (in source pixels) across all slices in this stack."""
+        if not self.slices:
+            return 0.0
+        return max(math.hypot(sl.get_width(), sl.get_height()) for sl in self.slices)
+
     @classmethod
     def from_spritesheet(
         cls,
