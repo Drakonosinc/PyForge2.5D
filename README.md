@@ -4,6 +4,7 @@
 [![Pygame-CE](https://img.shields.io/badge/Pygame--CE-2.4%2B-00A86B)](https://pyga.me/)
 [![NumPy](https://img.shields.io/badge/NumPy-1.24%2B-013243?logo=numpy&logoColor=white)](https://numpy.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/Drakonosinc/PyForge2.5D)
 
 **PyForge2.5D** (`import pyforge25d`) is a 100% game-agnostic, modular **2.5D / pseudo-3D rendering library for Pygame & NumPy** (zero OpenGL), part of the **PyForge** ecosystem alongside [`PyForgeUI`](https://github.com/Drakonosinc/PyForgeUI), [`PyForgeFX`](https://github.com/Drakonosinc/PyForgeFX), [`PyForgeAI`](https://github.com/Drakonosinc/PyForgeAI), and [`PyForge3D`](https://github.com/Drakonosinc/PyForge3D).
 
